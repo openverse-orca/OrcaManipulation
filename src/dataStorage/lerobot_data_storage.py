@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from orca_gym.recorder import SingleFrameTask
+
 from dataStorage.abstract_data_storage import AbstractDataStorage
 from dataStorage.robot_profile import RobotProfile
 
@@ -97,20 +98,28 @@ def _import_video_encoding_manager():
         "无法导入 VideoEncodingManager，请检查 lerobot 版本是否 >=0.3.0。"
         "如缺失，请执行 `pip install lerobot>=0.3.0` 安装。"
     )
+# cameras_conf 传感器开关 → (stream_kind, image key 后缀)；空后缀表示 image key 为相机名本身
+_STREAM_BY_CAPTURE_PROP: dict[str, tuple[str, str]] = {
+    "capture_rgb": ("color", ""),
+    "capture_depth": ("depth", "_depth"),
+    "capture_normal": ("normal", "_normal"),
+    "capture_object_color": ("object_color", "_object_color"),
+}
 
 
 def _collect_image_keys(cameras_conf: dict) -> list[str]:
     """从 cameras_conf 推导 LeRobot image feature key 列表。
 
     ``capture_rgb=True`` 的相机 → ``{camera_name}``，
-    ``capture_depth=True`` 的相机 → ``{camera_name}_depth``。
+    ``capture_depth=True`` → ``{camera_name}_depth``，
+    ``capture_normal=True`` → ``{camera_name}_normal``，
+    ``capture_object_color=True`` → ``{camera_name}_object_color``。
     """
     keys: list[str] = []
     for cam_name, props in cameras_conf.items():
-        if props.get("capture_rgb", False):
-            keys.append(cam_name)
-        if props.get("capture_depth", False):
-            keys.append(f"{cam_name}_depth")
+        for prop_key, (_stream_kind, suffix) in _STREAM_BY_CAPTURE_PROP.items():
+            if props.get(prop_key, False):
+                keys.append(f"{cam_name}{suffix}")
     return keys
 
 
@@ -598,7 +607,9 @@ class LerobotDataStorage(AbstractDataStorage):
 
         遍历 ``cameras_conf``：``capture_rgb=True`` 的相机提交 color task
         （image key = ``{camera_name}``），``capture_depth=True`` 的相机提交
-        depth task（image key = ``{camera_name}_depth``），目标
+        depth task（image key = ``{camera_name}_depth``），``capture_normal=True``
+        提交 normal task（``{camera_name}_normal``），``capture_object_color=True``
+        提交 object_color task（``{camera_name}_object_color``），目标
         ``simulate_index`` 相同。各 recorder 内部 save_worker FIFO 保证
         ``DecodeTask`` 先于同帧的 ``SingleFrameTask`` 执行，因此每个 future
         的 result 就是该相机在该 sim_idx 的解码帧。主相机 color task 作为
@@ -620,10 +631,13 @@ class LerobotDataStorage(AbstractDataStorage):
         # 主相机 color 作为协调者，单独提交。
         sub_tasks: list[tuple[str, str, str]] = []  # (env_cam, stream_kind, image_key)
         for env_cam, props in cameras_conf.items():
-            if props.get("capture_rgb", False) and env_cam != primary_cam:
-                sub_tasks.append((env_cam, "color", env_cam))
-            if props.get("capture_depth", False):
-                sub_tasks.append((env_cam, "depth", f"{env_cam}_depth"))
+            for prop_key, (stream_kind, suffix) in _STREAM_BY_CAPTURE_PROP.items():
+                if not props.get(prop_key, False):
+                    continue
+                # 主相机 color 作为协调者单独提交，不放入 sub_tasks
+                if env_cam == primary_cam and stream_kind == "color":
+                    continue
+                sub_tasks.append((env_cam, stream_kind, f"{env_cam}{suffix}"))
 
         sub_futures: dict[tuple[str, str], Future] = {}
         for env_cam, stream_kind, _key in sub_tasks:

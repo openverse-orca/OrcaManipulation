@@ -13,6 +13,14 @@ from dataStorage.robot_profile import RobotProfile
 
 _logger = logging.getLogger(__name__)
 
+# cameras_conf 传感器开关 → 流类型（用于 viewer 显示与 episode 视频保存）
+_CAMERA_TYPE_BY_CAPTURE_PROP: dict[str, str] = {
+    "capture_rgb": "color",
+    "capture_depth": "depth",
+    "capture_normal": "normal",
+    "capture_object_color": "object_color",
+}
+
 
 class AbstractDataStorage(metaclass=abc.ABCMeta):
     """数据存储抽象基类（格式无关）。
@@ -97,7 +105,8 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         本方法将 ``cameras_conf`` 保存到 ``self._cameras_conf``，并对每个相机
         调用 ``env.start_streaming`` 配置相机属性、开启推流和录制器。若
         ``show_viewer=True``，还会根据每个相机的 ``capture_rgb`` /
-        ``capture_depth`` 配置调用 ``env.show_camera`` 启动 viewer 显示。
+        ``capture_depth`` / ``capture_normal`` / ``capture_object_color`` 配置
+        调用 ``env.show_camera`` 启动 viewer 显示。
 
         Args:
             env: OrcaGym 环境。
@@ -105,18 +114,20 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
                 ``{camera_name: {属性键值对}}``，例如
                 ``{"camera_wrist_l": {"Width": 1080, "Height": 720,
                 "UseNvenc": True, "capture_rgb": True, "capture_depth": True}}``。
+                鱼眼相机可附加 ``camera_model=2`` 及 ``fisheye_*`` 参数（经
+                gRPC 下发，鱼眼流复用 color 通道推流与录制）。
             show_viewer: 是否启动 viewer 显示窗口。默认 ``True``。仅对配置中
                 ``capture_rgb=True`` 的相机显示 color 流，``capture_depth=True``
-                的相机显示 depth 流。
+                的相机显示 depth 流，``capture_normal=True`` 显示 normal 流，
+                ``capture_object_color=True`` 显示 object_color 流。
         """
         self._cameras_conf = dict(cameras_conf)
         for camera_name, props in self._cameras_conf.items():
             env.start_streaming(camera_name, **props)
             if show_viewer:
-                if props.get("capture_rgb", False):
-                    env.show_camera(camera_name, camera_type="color")
-                if props.get("capture_depth", False):
-                    env.show_camera(camera_name, camera_type="depth")
+                for prop_key, camera_type in _CAMERA_TYPE_BY_CAPTURE_PROP.items():
+                    if props.get(prop_key, False):
+                        env.show_camera(camera_name, camera_type=camera_type)
 
     def start_episode_recording(self, env: OrcaGymLocalEnv, episode_index: int, start_simulate_index: int) -> None:
         """记录 episode 起始仿真步索引（在 episode 开始时调用）。
@@ -152,7 +163,8 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
     def _save_episode_videos(self, env: OrcaGymLocalEnv) -> dict:
         """保存 episode 区间的视频流为 MP4（在 ``save_data`` 中调用）。
 
-        对每个已配置的相机，根据其 ``capture_rgb`` / ``capture_depth`` 配置
+        对每个已配置的相机，根据其 ``capture_rgb`` / ``capture_depth`` /
+        ``capture_normal`` / ``capture_object_color`` 配置
         调用 ``env.save_streaming``，将 ``[episode_start_sim_idx,
         episode_end_sim_idx]`` 区间保存为独立 MP4 文件。
 
@@ -183,12 +195,12 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         results: dict[str, dict[str, object]] = {}
         for camera_name, props in self._cameras_conf.items():
             cam_results: dict[str, object] = {}
-            # 根据 capture_rgb / capture_depth 决定保存哪些流类型
-            cam_types_to_save: list[str] = []
-            if props.get("capture_rgb", False):
-                cam_types_to_save.append("color")
-            if props.get("capture_depth", False):
-                cam_types_to_save.append("depth")
+            # 根据 capture_* 开关决定保存哪些流类型
+            cam_types_to_save = [
+                camera_type
+                for prop_key, camera_type in _CAMERA_TYPE_BY_CAPTURE_PROP.items()
+                if props.get(prop_key, False)
+            ]
 
             for cam_type in cam_types_to_save:
                 file_name = f"{camera_name}_{cam_type}_episode_{episode_index:03d}.mp4"

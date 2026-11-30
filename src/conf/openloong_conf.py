@@ -47,6 +47,11 @@ positions_group = 1
 
 base_body = "base_link"
 
+# capture_normal / capture_object_color：法线 / 实例分割色标流（默认关闭，按需开启）。
+# 多相机默认共用同一端口（color 7070 / depth 7071 / normal 7072 / object_color 7073），
+# 引擎在端口冲突时自动重分配，客户端经 GetCameraProperties 读取真实端口。
+# 鱼眼相机：附加 "camera_model": 2 及可选 "fisheye_*" 参数（键名同 proto 字段），
+# 鱼眼仅支持 RGB，经 color 通道推流/录制。
 cameras_conf = {
     "camera_wrist_l": {
         "width": 1080,
@@ -54,6 +59,8 @@ cameras_conf = {
         "use_nvenc": True,
         "capture_rgb": True,
         "capture_depth": False,
+        "capture_normal": False,
+        "capture_object_color": False,
     },
     "camera_wrist_r": {
         "width": 1080,
@@ -61,6 +68,8 @@ cameras_conf = {
         "use_nvenc": True,
         "capture_rgb": True,
         "capture_depth": False,
+        "capture_normal": False,
+        "capture_object_color": False,
     },
     "camera_head": {
         "width": 1080,
@@ -68,5 +77,7 @@ cameras_conf = {
         "use_nvenc": True,
         "capture_rgb": True,
         "capture_depth": False,
+        "capture_normal": False,
+        "capture_object_color": False,
     }
 }
