@@ -265,6 +265,31 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         ...
 
 
+def _align_steps_to_video_frames(
+    step_sim_indices: list[int],
+    frame_sim_indices: list[int],
+    primer_count: int = 0,
+) -> np.ndarray:
+    """计算每个控制步对应的 MP4 帧号。
+
+    取 ``simulate_index`` 不晚于该控制步的最后一帧（因果对齐，有同索引
+    帧时即为该帧）。早于视频首帧的控制步对齐到首帧。
+
+    Args:
+        step_sim_indices: 每个控制步的仿真步索引（按采集顺序）。
+        frame_sim_indices: MP4 各帧的仿真步索引（按写入顺序，升序）。
+        primer_count: MP4 开头不计入 ``frame_sim_indices`` 的 primer 帧数。
+
+    Returns:
+        长度与 ``step_sim_indices`` 相同的 MP4 帧号数组。
+    """
+    frames = np.asarray(frame_sim_indices, dtype=np.int64)
+    steps = np.asarray(step_sim_indices, dtype=np.int64)
+    # side="right" - 1：最后一个 simulate_index <= 当前步的帧；早于首帧时裁剪到首帧
+    pos = np.clip(np.searchsorted(frames, steps, side="right") - 1, 0, len(frames) - 1)
+    return pos + primer_count
+
+
 class Hdf5DataStorage(AbstractDataStorage):
     """HDF5 格式数据存储中间类。
 
@@ -273,7 +298,8 @@ class Hdf5DataStorage(AbstractDataStorage):
         - ``create_dataset``：HDF5 数据集创建（支持嵌套 group 路径）
         - ``collection_data``：按 key 追加到 ``self.data[key]`` 列表，追加
           ``env.data.time`` 到 ``time_step``
-        - ``save_data``：模板方法（写 HDF5 + task/scene_info + 视频）
+        - ``save_data``：模板方法（写 HDF5 + task/scene_info + 视频 +
+          每步对应的视频帧号 ``video_frame_index/<camera>/<type>``）
         - ``_save_data``：遍历 ``self.data`` 调 ``create_dataset``
         - ``clear_data``：清空 data，删 unit_path，重置
 
@@ -297,6 +323,8 @@ class Hdf5DataStorage(AbstractDataStorage):
         )
         self.hdf5_path = hdf5_path
         self.data["time_step"] = []
+        # 每个控制步的仿真步索引，仅用于保存时对齐视频帧号，不落盘
+        self._step_sim_indices: list[int] = []
         # HDF5 per-episode UUID 目录管理（LeRobot 不需要这套路径逻辑）
         self.current_unit_path: str | None = None
         self.get_next_unit_path()
@@ -349,7 +377,12 @@ class Hdf5DataStorage(AbstractDataStorage):
         ``command_targets`` 为数采管理器在 run_controllers 后采集的命令目标
         快照（键为数据集路径，如 ``/action/end/target_position``），与 obs
         同帧追加落盘；为 None 时行为与原先完全一致。
+
+        ``simulate_index`` 为当前控制步的仿真步索引，与 ``time_step`` 同帧
+        记到 ``self._step_sim_indices``（不落盘），``save_data`` 时用它把每个
+        控制步对齐到 MP4 帧号。
         """
+        simulate_index = kwargs.get("simulate_index")
         if command_targets:
             data = {**data, **command_targets}
         for key, value in data.items():
@@ -357,13 +390,22 @@ class Hdf5DataStorage(AbstractDataStorage):
                 self.data[key] = []
             self.data[key].append(value)
         self.data["time_step"].append(env.data.time)
+        if simulate_index is not None:
+            self._step_sim_indices.append(simulate_index)
 
     def save_data(self, env: OrcaGymLocalEnv | None = None, **kwargs):
         """保存数据（含视频流）。
 
-        先调用 ``_save_data`` 写 HDF5，再写入 task/scene 元信息。若 ``env``
-        非空且已配置相机（通过 ``setup_cameras``），会调用
-        ``_save_episode_videos`` 将 episode 区间的视频流保存为 MP4。
+        先调用 ``_save_data`` 写 HDF5，再保存 episode 区间的视频流为 MP4，
+        最后写入 task/scene 元信息和每个控制步对应的视频帧号。
+
+        视频帧号写在 ``video_frame_index/<camera_name>/<cam_type>``，长度与
+        ``time_step`` 相同：第 i 行是第 i 个控制步对应的 MP4 帧号。控制频率
+        高于视频帧率时，对齐到不晚于该步的最后一个视频帧，即多个控制步共用
+        一帧。
+
+        若 ``env`` 为 ``None``、未配置相机（通过 ``setup_cameras``）或未开启
+        视频录制，则不写 ``video_frame_index``。
 
         任务失败时不应调用本方法，而应调用 ``clear_data`` 重置数据。
 
@@ -373,6 +415,10 @@ class Hdf5DataStorage(AbstractDataStorage):
                 ``task_description`` 等。
         """
         self._save_data(**kwargs)
+
+        # 任务成功保存数据后，保存 episode 区间的视频流为 MP4
+        video_results = self._save_episode_videos(env) if env is not None else {}
+
         with h5py.File(self.get_hdf5_absolute_path(), 'r+') as f:
             task_info = kwargs.get("task_info", {})
             scene_info = kwargs.get("scene_info", {})
@@ -380,13 +426,41 @@ class Hdf5DataStorage(AbstractDataStorage):
             scene_info_str = json.dumps(scene_info)
             f.create_dataset("task_info", data=task_info_str)
             f.create_dataset("scene_info", data=scene_info_str)
-
-        # 任务成功保存数据后，保存 episode 区间的视频流为 MP4
-        if env is not None:
-            self._save_episode_videos(env)
+            self._write_video_frame_index(f, video_results)
 
         self.data = {"time_step": []}
+        self._step_sim_indices = []
         self.get_next_unit_path()
+
+    def _write_video_frame_index(self, f: h5py.File, video_results: dict) -> None:
+        """把每个控制步对应的 MP4 帧号写入 HDF5（在 ``save_data`` 中调用）。
+
+        Args:
+            f: 已写好的 HDF5 文件（``r+`` 模式）。
+            video_results: ``_save_episode_videos`` 的返回值，形如
+                ``{camera_name: {cam_type: RemuxResult}}``。没有视频帧的流
+                跳过。
+        """
+        step_sim_indices = self._step_sim_indices
+        if not step_sim_indices or len(step_sim_indices) != len(self.data["time_step"]):
+            return
+
+        for camera_name, cam_results in video_results.items():
+            for cam_type, result in cam_results.items():
+                if result is None or not result.frame_indices:
+                    continue
+                # 首帧非关键帧时 MP4 最前面会多一个 primer 帧，不计入 frame_indices
+                primer_count = result.frame_count - len(result.frame_indices)
+                frame_index = _align_steps_to_video_frames(
+                    step_sim_indices, result.frame_indices, primer_count
+                )
+                self.create_dataset(
+                    f, f"video_frame_index/{camera_name}/{cam_type}", data=frame_index
+                )
+                _logger.info(
+                    f"Video frame index written: camera={camera_name} type={cam_type} "
+                    f"steps={len(frame_index)} frames={len(result.frame_indices)}"
+                )
 
     def _save_data(self, **kwargs):
         """写 HDF5：遍历 ``self.data`` 调 ``create_dataset``。"""
@@ -405,6 +479,7 @@ class Hdf5DataStorage(AbstractDataStorage):
     def clear_data(self):
         """清空 data，删 unit_path，重置。"""
         self.data = {"time_step": []}
+        self._step_sim_indices = []
         # 重置 episode 录制索引，避免下次 save_data 误用上一集的区间
         self._episode_start_sim_idx = None
         self._episode_end_sim_idx = None
