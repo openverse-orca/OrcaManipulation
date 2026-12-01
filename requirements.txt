@@ -12,6 +12,13 @@ pyarrow>=14.0.0
 typing_extensions>=4.7.0
 gymnasium
 
+# RLDS / TFDS 数据格式支持（仅在 writer.start() 转换阶段导入 tensorflow）
+# tensorflow-metadata <1.17：1.21 起生成的 pb2 gencode 要求 protobuf>=6.31，
+# 会与 orca 环境中与 C++ gRPC 侧匹配的 protobuf 5.29.6 冲突
+tensorflow-cpu>=2.20,<2.21
+tensorflow-datasets>=4.9.10,<4.10
+tensorflow-metadata<1.17
+
 # 流体仿真（SPH-MuJoCo 耦合），详见 src/examples/fluid/requirements.txt
 orca-sph==26.3.1; sys_platform == "linux"
 matplotlib>=3.7.0

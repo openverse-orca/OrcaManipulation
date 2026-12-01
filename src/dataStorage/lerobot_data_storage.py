@@ -2,8 +2,10 @@
 
 设计要点（多相机同步 + 回调直接 add_frame 真实图像）：
     默认主时钟 = 仿真时间（由 ``collection_data`` 的调用方传入 simulate_index）。
-    ``collection_data`` 在每个控制步被调用，用当前 ``simulate_index`` 提交
+    ``collection_data`` 在每个控制步被调用，用"上一步"的 ``simulate_index`` 提交
     ``SingleFrameTask``（每个相机一个，目标 sim_idx 相同）：
+        - manager 在 env.step(k) 之后、render(k) 之前调用，第 k 帧画面是 state_k；
+          一步 = (state_i, 帧_i, action=state_{i+1})，所以取帧要用上一步的 sim_idx。
         - 各 recorder 的 save_worker 内部 FIFO 保证 ``DecodeTask`` 先于
           ``SingleFrameTask`` 执行，因此每个 ``SingleFrameTask`` 的 future
           result 就是该相机在该 sim_idx 的解码帧（由持久 CodecContext 解码）。
@@ -557,26 +559,39 @@ class LerobotDataStorage(AbstractDataStorage):
             cameras_conf: 相机配置（由 ``setup_cameras`` 注入到 env）。
             writer: ``LeRobotDatasetWriter`` 实例。
             task: 任务描述字符串。
+        Raises:
+            ValueError: 没有任何相机开启 RGB 流。
         """
         self._lr_env = env
         self._lr_cameras_conf = dict(cameras_conf)
         self._lr_writer = writer
         self._lr_task = task
-        self._lr_primary_camera = next(iter(self._lr_cameras_conf.keys())) if self._lr_cameras_conf else None
+        # 开启哪些相机/流由配置里的 capture_* 决定；排在前面但所有流都关闭的
+        # 相机不会启动录制器，不能当主相机
+        self._lr_primary_camera = None
+        for cam_name, props in self._lr_cameras_conf.items():
+            if props.get("capture_rgb", False):
+                self._lr_primary_camera = cam_name
+                break
+        if self._lr_primary_camera is None:
+            raise ValueError(
+                "cameras_conf 中没有任何 capture_rgb=True 的相机；"
+                "LeRobot 采集需要一个开启 RGB 流的相机作为主相机"
+            )
 
     # -- 覆盖 AbstractDataStorage 的接口 --
 
     def collection_data(self, data: dict, env: OrcaGymLocalEnv, **kwargs) -> None:
         """直接提交 SingleFrameTask 回调写帧（回调内解码真实图像 + add_frame）。
 
-        每个控制步直接用当前 ``simulate_index`` 提交 ``SingleFrameTask``，
+        每个控制步用"上一步"的 ``simulate_index`` 提交 ``SingleFrameTask``，
         由 WebSocket 接收线程在帧到达时触发，worker 线程执行回调。
         若帧不存在（渲染跳号），``SingleFrameTask.execute`` 自动丢弃。
 
         不需要主线程做降频门控查询——``simulate_index`` 与渲染帧 1:1 对应
-        （每个控制步都会 ``env.render(simulate_index)``），``SingleFrameTask``
-        的触发条件 ``current_simulate_index >= task.simulate_index`` 正好
-        匹配"帧到达后触发"的语义。
+        （每个控制步都会 ``env.render(simulate_index)``），上一步的帧此时已经渲染，
+        ``SingleFrameTask`` 的触发条件 ``current_simulate_index >= task.simulate_index``
+        正好匹配"帧到达后触发"的语义。
 
         Args:
             data: ``obs_callback`` 返回的观测字典。
@@ -591,10 +606,16 @@ class LerobotDataStorage(AbstractDataStorage):
 
         state_cur = self.build_state(data)
 
+        # 帧配对契约：manager 在 env.step(k) 之后、render(k) 之前调用本方法，
+        # 第 k 帧画面对应 state_k。一步 = (state_i, 帧_i, action=state_{i+1})，
+        # 取帧必须用"上一步"的 simulate_index；用当前值会让图像领先 state 一帧。
         # 第一帧没有 prev_state（无 action 可移位），只缓存不提交
         if self._lr_prev_state is not None:
-            self._submit_frame_task(self._lr_prev_state, state_cur, simulate_index)
+            self._submit_frame_task(
+                self._lr_prev_state, state_cur, self._lr_prev_sim_idx
+            )
         self._lr_prev_state = state_cur
+        self._lr_prev_sim_idx = simulate_index
 
     def _submit_frame_task(
         self,
@@ -745,6 +766,7 @@ class LerobotDataStorage(AbstractDataStorage):
     def _reset_episode(self) -> None:
         """重置本集所有流式状态。"""
         self._lr_prev_state: np.ndarray | None = None
+        self._lr_prev_sim_idx: int | None = None
         self._lr_ep_start_sim_idx: int | None = None
         self._lr_ep_end_sim_idx: int | None = None
         self._lr_pending_futures: list[Future] = []
