@@ -290,6 +290,10 @@ def _align_steps_to_video_frames(
     return pos + primer_count
 
 
+# 公开别名：供 Robomimic 等其他存储实现复用同一套「控制步 ↔ 视频帧」对齐规则
+align_steps_to_video_frames = _align_steps_to_video_frames
+
+
 class Hdf5DataStorage(AbstractDataStorage):
     """HDF5 格式数据存储中间类。
 
