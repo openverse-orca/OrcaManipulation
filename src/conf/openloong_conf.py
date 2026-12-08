@@ -61,6 +61,7 @@ cameras_conf = {
         "capture_depth": False,
         "capture_normal": False,
         "capture_object_color": False,
+        "camera_model": 1
     },
     "camera_wrist_r": {
         "width": 1080,
@@ -70,6 +71,7 @@ cameras_conf = {
         "capture_depth": False,
         "capture_normal": False,
         "capture_object_color": False,
+        "camera_model": 1
     },
     "camera_head": {
         "width": 1080,
@@ -79,5 +81,6 @@ cameras_conf = {
         "capture_depth": False,
         "capture_normal": False,
         "capture_object_color": False,
+        "camera_model": 1
     }
 }

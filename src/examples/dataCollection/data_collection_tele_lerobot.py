@@ -184,6 +184,8 @@ class LeRobotEpisodeCallback:
                 cameras_conf=self._cameras_conf,
                 state_dim=self._storage.state_dim,
                 state_names=self._storage.state_names,
+                action_dim=self._storage.action_dim,
+                action_names=self._storage.action_names,
                 resume=self._resume,
                 robot_type=self._agent_name,
             )

@@ -10,9 +10,10 @@
     - 图像：每个 RGB 相机的视频帧解码后嵌入 ``obs/<camera>_image``
       ``(T, H, W, 3)`` uint8，不另存 MP4
 
-行对齐：第 i 行 = (obs_i, 同帧的 command_targets_i)，沿用现有自定义 HDF5 约定。
-注意 ``actions[i] = command_i`` 是「导致当前状态的动作」，比「下一步该做的动作」
-滞后一帧。
+行对齐：第 i 行 = (obs_i, actions=command_{i+1})，与自定义 HDF5 / LeRobot / RLDS
+的 ``action[i] = command[i+1]`` 移位一致：第 i 步的 command_targets 是产生 obs_i
+的命令，操作者看到 obs_i 之后下发的命令是第 i+1 步的命令。每集首行 obs 只缓存
+不成行，末行没有下一步命令，也不成行。
 
 数据流（与自定义 HDF5 一样，视频帧不逐帧进内存、采集期间没有文件 IO）：
     1. ``collection_data`` 只把数值行和仿真步号留在内存（每行几百字节）
@@ -383,7 +384,7 @@ class RobomimicDataStorage(AbstractDataStorage):
             return
 
         row, action = self._build_row(data, kwargs.get("command_targets"))
-        if not self._rb_step_sim_indices:
+        if not self._rb_first_row:
             reserved = set(self.image_keys) | {_ACTIONS_NAME}
             conflict = sorted(set(row) & reserved)
             if conflict:
@@ -402,10 +403,16 @@ class RobomimicDataStorage(AbstractDataStorage):
             )
             return
 
-        for key, value in row.items():
-            self._rb_row_buffers.setdefault(key, []).append(value)
-        self._rb_actions.append(action)
-        self._rb_step_sim_indices.append(int(simulate_index))
+        # 行契约：第 i 行 = (obs_i, actions=command_{i+1})，与自定义 HDF5 /
+        # LeRobot / RLDS 的移位一致。上一行的 obs 配上本步命令后成行；本行 obs
+        # 先缓存，等下一步调用的命令。末行没有下一步命令，不会成行。
+        if self._rb_prev_row is not None:
+            for key, value in self._rb_prev_row.items():
+                self._rb_row_buffers.setdefault(key, []).append(value)
+            self._rb_actions.append(action)
+            self._rb_step_sim_indices.append(self._rb_prev_sim_idx)
+        self._rb_prev_row = row
+        self._rb_prev_sim_idx = int(simulate_index)
 
     def save_data(self, env: OrcaGymLocalEnv | None = None, **kwargs) -> str | None:
         """任务成功：把当前集提交给后台保存，立即返回 ``"demo_<N>"``。
@@ -576,6 +583,7 @@ class RobomimicDataStorage(AbstractDataStorage):
         self._rb_row_buffers.clear()
         self._rb_actions.clear()
         self._rb_step_sim_indices.clear()
+        self._rb_prev_row = None
         _logger.error(f"[Robomimic] 本集已中止: {error}")
 
     def _reset_episode(self) -> None:
@@ -587,6 +595,9 @@ class RobomimicDataStorage(AbstractDataStorage):
         self._rb_first_row: dict[str, tuple[tuple, np.dtype]] = {}
         self._rb_first_action_shape: tuple = ()
         self._rb_episode_error: BaseException | None = None
+        # 缓存的本行 obs 与步号，等下一步命令到达后成行（见 collection_data 行契约）
+        self._rb_prev_row: dict[str, np.ndarray] | None = None
+        self._rb_prev_sim_idx: int = 0
 
     def _rollback_demo_index(self, demo_index: int) -> None:
         """提交 / 保存失败的是最后一个 job 时回退序号，避免主文件出现空洞。"""

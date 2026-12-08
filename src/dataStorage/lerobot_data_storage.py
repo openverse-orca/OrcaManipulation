@@ -5,14 +5,14 @@
     ``collection_data`` 在每个控制步被调用，用"上一步"的 ``simulate_index`` 提交
     ``SingleFrameTask``（每个相机一个，目标 sim_idx 相同）：
         - manager 在 env.step(k) 之后、render(k) 之前调用，第 k 帧画面是 state_k；
-          一步 = (state_i, 帧_i, action=state_{i+1})，所以取帧要用上一步的 sim_idx。
+          一步 = (state_i, 帧_i, action=command_{i+1})，所以取帧要用上一步的 sim_idx。
         - 各 recorder 的 save_worker 内部 FIFO 保证 ``DecodeTask`` 先于
           ``SingleFrameTask`` 执行，因此每个 ``SingleFrameTask`` 的 future
           result 就是该相机在该 sim_idx 的解码帧（由持久 CodecContext 解码）。
         - 主相机的 ``on_frame`` 回调内等待所有副相机 future 完成，收集各相机
           decoded_frame，合并成 ``images`` 字典后调用 ``add_frame``。
         - 副相机的 ``on_frame`` 为 no-op（结果通过 future 由主相机收集）。
-        - 最后一帧（无 next-state 作 action）在 save_data 时丢弃。
+        - 最后一帧（无下一步命令作 action）不会提交，``save_data`` 时无末帧可丢弃。
     episode 成功后 ``save_data`` 调用 ``flush_episode``（同步 ``save_episode``，
     LeRobot 内部完成 parquet + meta + ffmpeg 编码）。
 
@@ -29,15 +29,21 @@
         SingleFrameTask 回调（主相机回调内等待副相机 future + add_frame）
     T0（主线程，episode 结束）：flush_episode（同步 save_episode）
 
-State/action 布局（各机器人不同，由 RobotProfile.build_state() 决定）：
-    openloong (16 维)：l_pos(3) + l_quat_xyzw(4) + r_pos(3) + r_quat_xyzw(4) + l_grip(1) + r_grip(1)
-    tiangong2 (38 维)：l_pos(3) + l_quat_xyzw(4) + r_pos(3) + r_quat_xyzw(4) + effector_motor_norm(24)
+State/action 布局（各机器人不同，由 RobotProfile.build_state() / build_action() 决定）：
+    openloong state (30 维)：l_arm_q(7) + r_arm_q(7) + l_pos(3) + l_quat_xyzw(4) + r_pos(3)
+        + r_quat_xyzw(4) + l_grip(1) + r_grip(1)
+    openloong action (16 维)：l_target_pos(3) + l_target_quat_xyzw(4) + r_target_pos(3)
+        + r_target_quat_xyzw(4) + l_grip(1) + r_grip(1)
+    tiangong2 (38 维)：state = l_pos(3) + l_quat_xyzw(4) + r_pos(3) + r_quat_xyzw(4) + effector_motor_norm(24)
+        action = 末端目标(14) + effector_motor_norm(24)
 
-    action[i] = state[i+1]（next-step 移位约定，与 v5 及 openpi 训练约定一致）。
+action 是控制器命令（臂控制器命令快照 + 夹爪 ctrl），action[i] = command[i+1]
+（next-step 移位：第 i 步的控制值是产生 state_i 的命令，操作者在看到 state_i 之后
+下发的命令是第 i+1 步的控制值）。
 
 运行环境：
-    本模块依赖 lerobot>=0.3.0 + orca_gym 26.6.x + av。若当前环境缺失
-    lerobot 库，动态导入会抛出 ImportError 并提示安装，不会影响 HDF5 采集流程。
+    本模块依赖 lerobot>=0.3.0 + orca_gym 26.6.x + av。导入本模块即要求
+    环境已安装 lerobot（缺失时在 import 阶段直接报错）。
     其他开发人员如果不需要 LeRobot 数据格式功能，可忽略本模块。
 """
 from __future__ import annotations
@@ -49,7 +55,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import VideoEncodingManager
 from orca_gym.recorder import SingleFrameTask
 
 from dataStorage.abstract_data_storage import AbstractDataStorage
@@ -63,43 +70,6 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# 动态导入 lerobot（缺失时抛出 ImportError 并提示安装，不影响其他模块）
-# ---------------------------------------------------------------------------
-
-def _import_lerobot_dataset():
-    """动态导入 LeRobotDataset，兼容新旧模块路径。"""
-    for mod in (
-        "lerobot.datasets.lerobot_dataset",
-        "lerobot.common.datasets.lerobot_dataset",
-    ):
-        try:
-            import importlib
-            return importlib.import_module(mod).LeRobotDataset
-        except Exception:
-            pass
-    raise ImportError(
-        "无法导入 LeRobotDataset。当前环境缺失 lerobot 库，"
-        "请执行 `pip install lerobot>=0.3.0` 安装。"
-        "如不需要 LeRobot 格式功能，可忽略本模块，使用现有的 HDF5 采集流程即可。"
-    )
-
-
-def _import_video_encoding_manager():
-    """动态导入 VideoEncodingManager，作为 with 上下文管理器使用。"""
-    for mod in (
-        "lerobot.datasets.video_utils",
-        "lerobot.common.datasets.video_utils",
-    ):
-        try:
-            import importlib
-            return importlib.import_module(mod).VideoEncodingManager
-        except Exception:
-            pass
-    raise ImportError(
-        "无法导入 VideoEncodingManager，请检查 lerobot 版本是否 >=0.3.0。"
-        "如缺失，请执行 `pip install lerobot>=0.3.0` 安装。"
-    )
 # cameras_conf 传感器开关 → (stream_kind, image key 后缀)；空后缀表示 image key 为相机名本身
 _STREAM_BY_CAPTURE_PROP: dict[str, tuple[str, str]] = {
     "capture_rgb": ("color", ""),
@@ -218,6 +188,8 @@ class LeRobotDatasetWriter:
         cameras_conf: dict,
         state_dim: int,
         state_names: list[str],
+        action_dim: int,
+        action_names: list[str],
         resume: bool = False,
         robot_type: str = "humanoid",
     ) -> "LeRobotDatasetWriter":
@@ -231,7 +203,6 @@ class LeRobotDatasetWriter:
         配置），假设所有相机分辨率一致。
         """
         _validate_dataset_root(root)
-        LeRobotDataset = _import_lerobot_dataset()
         image_keys = _collect_image_keys(cameras_conf)
 
         if resume and Path(root).exists():
@@ -263,12 +234,12 @@ class LeRobotDatasetWriter:
                 "observation.state": {
                     "dtype": "float32",
                     "shape": (state_dim,),
-                    "names": [state_names],
+                    "names": state_names,
                 },
                 "action": {
                     "dtype": "float32",
-                    "shape": (state_dim,),
-                    "names": [state_names],
+                    "shape": (action_dim,),
+                    "names": action_names,
                 },
             }
             for key in image_keys:
@@ -301,7 +272,6 @@ class LeRobotDatasetWriter:
     # -- context manager（管理 VideoEncodingManager 生命周期）--
 
     def __enter__(self) -> "LeRobotDatasetWriter":
-        VideoEncodingManager = _import_video_encoding_manager()
         self._vem_ctx = VideoEncodingManager(self._dataset)
         self._vem_ctx.__enter__()
         return self
@@ -520,6 +490,24 @@ class LerobotDataStorage(AbstractDataStorage):
         """LeRobot state 列名（委托给 profile）。"""
         return self._robot_profile.state_names
 
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        """从控制器命令快照组装 action 向量（委托给 profile）。"""
+        if command_targets is None:
+            raise ValueError(
+                "command_targets 为 None：没有控制器提供命令快照，无法组装 action"
+            )
+        return self._robot_profile.build_action(obs, command_targets)
+
+    @property
+    def action_dim(self) -> int:
+        """action 维度（委托给 profile）。"""
+        return self._robot_profile.action_dim
+
+    @property
+    def action_names(self) -> list[str]:
+        """action 列名（委托给 profile）。"""
+        return self._robot_profile.action_names
+
     @property
     def buffered_frame_count(self) -> int:
         """当前集已写帧数（从 LeRobot episode_buffer 实时读取）。
@@ -596,7 +584,8 @@ class LerobotDataStorage(AbstractDataStorage):
         Args:
             data: ``obs_callback`` 返回的观测字典。
             env: OrcaGym 环境。
-            **kwargs: 必须含 ``simulate_index``（当前物理仿真步索引）。
+            **kwargs: 必须含 ``simulate_index``（当前物理仿真步索引）和
+                ``command_targets``（控制器命令快照）。
         """
         if self._lr_writer is None or self._lr_env is None or self._lr_primary_camera is None:
             return
@@ -605,14 +594,15 @@ class LerobotDataStorage(AbstractDataStorage):
             return
 
         state_cur = self.build_state(data)
+        action_cur = self.build_action(data, kwargs.get("command_targets"))
 
         # 帧配对契约：manager 在 env.step(k) 之后、render(k) 之前调用本方法，
-        # 第 k 帧画面对应 state_k。一步 = (state_i, 帧_i, action=state_{i+1})，
+        # 第 k 帧画面对应 state_k。一步 = (state_i, 帧_i, action=command_{i+1})，
         # 取帧必须用"上一步"的 simulate_index；用当前值会让图像领先 state 一帧。
         # 第一帧没有 prev_state（无 action 可移位），只缓存不提交
         if self._lr_prev_state is not None:
             self._submit_frame_task(
-                self._lr_prev_state, state_cur, self._lr_prev_sim_idx
+                self._lr_prev_state, action_cur, self._lr_prev_sim_idx
             )
         self._lr_prev_state = state_cur
         self._lr_prev_sim_idx = simulate_index
@@ -639,7 +629,8 @@ class LerobotDataStorage(AbstractDataStorage):
 
         Args:
             state_prev: 上一帧的 state（作为 ``observation.state``）。
-            action: 当前帧的 state（作为 ``action``，next-step 移位）。
+            action: 当前步的控制器命令（作为 ``action``，与 ``state_prev`` 配对，
+                即 action[i] = command[i+1]）。
             simulate_index: 目标帧的 simulate_index。
         """
         writer = self._lr_writer

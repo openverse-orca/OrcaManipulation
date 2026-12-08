@@ -61,6 +61,17 @@ class _FakeProfile(RobotProfile):
     def state_names(self) -> list[str]:
         return ["a"]
 
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        return np.zeros(1, dtype=np.float32)
+
+    @property
+    def action_dim(self) -> int:
+        return 1
+
+    @property
+    def action_names(self) -> list[str]:
+        return ["a"]
+
 
 def _encode_mp4(path: str, frames: list[np.ndarray]) -> None:
     """RGB 无损编码（libx264rgb crf=0，默认含 B 帧，检验解码按显示顺序输出）。"""
@@ -222,7 +233,8 @@ def test_structure_matches_robomimic_contract(tmp_path: Path) -> None:
     _record_all(storage, env, manager, 4, start_sim_idx=10)
 
     # 采集期间没有任何文件 IO：目录里只有文件锁，也没有提交过视频保存
-    assert storage.get_collected_frame_count() == 4
+    # 行契约：4 步只有 3 行（末行没有下一步命令）
+    assert storage.get_collected_frame_count() == 3
     assert os.listdir(_out_dir(storage)) == ["demo.hdf5.lock"]
     assert manager.calls == []
 
@@ -235,7 +247,7 @@ def test_structure_matches_robomimic_contract(tmp_path: Path) -> None:
 
     # 每个 RGB 相机一次区间 remux：[首个步号, 末个步号]，保留非关键帧
     assert manager.calls == [
-        {"camera": cam, "start": 10, "end": 13, "stream_kind": "color", "truncate": False}
+        {"camera": cam, "start": 10, "end": 12, "stream_kind": "color", "truncate": False}
         for cam in RGB_CAMERAS
     ]
     assert not os.path.exists(str(path) + ".lock")  # close 释放文件锁
@@ -244,15 +256,16 @@ def test_structure_matches_robomimic_contract(tmp_path: Path) -> None:
     with h5py.File(path, "r") as f:
         assert list(f["data"].keys()) == ["demo_0"]
         demo = f["data/demo_0"]
-        assert demo.attrs["num_samples"] == 4
+        assert demo.attrs["num_samples"] == 3
         assert demo.attrs["task_description"] == json.dumps(TASK, ensure_ascii=False)
         assert json.loads(demo.attrs["task_info"]) == {"a": 1}
 
-        # actions：target_position + target_orientation 沿末维展平拼接
-        assert demo["actions"].shape == (4, 14)
+        # actions：target_position + target_orientation 沿末维展平拼接。
+        # actions[i] = command[i+1]（next-step 移位），obs 行仍是第 i 步的观测
+        assert demo["actions"].shape == (3, 14)
         assert demo["actions"].dtype == np.float32
-        for i in range(4):
-            assert np.array_equal(demo["actions"][i], _expected_action(10.0 + i))
+        for i in range(3):
+            assert np.array_equal(demo["actions"][i], _expected_action(11.0 + i))
 
         # obs：key 原样写入，/ 换 _
         obs = demo["obs"]
@@ -264,16 +277,16 @@ def test_structure_matches_robomimic_contract(tmp_path: Path) -> None:
             "camera_head_image",
             "camera_wrist_l_image",
         }
-        assert obs["action_joint_position"].shape == (4, 7)
-        assert obs["action_end_target_position"].shape == (4, 2, 3)
-        assert obs["action_end_target_orientation"].shape == (4, 2, 4)
+        assert obs["action_joint_position"].shape == (3, 7)
+        assert obs["action_end_target_position"].shape == (3, 2, 3)
+        assert obs["action_end_target_orientation"].shape == (3, 2, 4)
         assert obs["action_end_target_position"][2][0][1] == pytest.approx(12.0)
 
         # 图像：仅 capture_rgb=True 的相机，(T, H, W, 3) uint8，每步取自己步号的帧
-        assert obs["camera_head_image"].shape == (4, *IMAGE_SHAPE)
+        assert obs["camera_head_image"].shape == (3, *IMAGE_SHAPE)
         assert obs["camera_head_image"].dtype == np.uint8
-        assert _frame_ids(f, "demo_0", "camera_head") == [10, 11, 12, 13]
-        assert _frame_ids(f, "demo_0", "camera_wrist_l") == [10, 11, 12, 13]
+        assert _frame_ids(f, "demo_0", "camera_head") == [10, 11, 12]
+        assert _frame_ids(f, "demo_0", "camera_wrist_l") == [10, 11, 12]
         for key, cam in (("camera_head_image", "camera_head"), ("camera_wrist_l_image", "camera_wrist_l")):
             assert (obs[key][0, 1:, :, :] == PIXEL_BY_CAMERA[cam]).all()
         assert obs["camera_head_image"].compression == "gzip"
@@ -287,7 +300,7 @@ def test_structure_matches_robomimic_contract(tmp_path: Path) -> None:
 def test_env_args_override(tmp_path: Path) -> None:
     custom = {"env_name": "Other", "type": 4, "env_kwargs": {"x": 1}}
     storage, env, manager = _make_storage(tmp_path, env_args=custom)
-    _record_all(storage, env, manager, 1)
+    _record_all(storage, env, manager, 2)  # 2 步成 1 行，单步会因 0 行被丢弃
     storage.save_data()
     storage.close()
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
@@ -329,8 +342,8 @@ def test_robomimic_file_utils_smoke(tmp_path: Path) -> None:
 
     dataset = SequenceDataset(hdf5_path=path, obs_keys=obs_keys, dataset_keys=["actions"], frame_stack=1, seq_length=1)
     assert dataset.n_demos == 1
-    assert dataset.get_dataset_for_ep("demo_0", "actions").shape == (3, 14)
-    assert dataset.get_dataset_for_ep("demo_0", "obs/camera_head_image").shape == (3, *IMAGE_SHAPE)
+    assert dataset.get_dataset_for_ep("demo_0", "actions").shape == (2, 14)
+    assert dataset.get_dataset_for_ep("demo_0", "obs/camera_head_image").shape == (2, *IMAGE_SHAPE)
 
 
 # ---------------------------------------------------------------------------
@@ -361,9 +374,9 @@ def test_save_returns_immediately_and_close_waits(tmp_path: Path) -> None:
     assert storage.num_demos == 2
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
         assert sorted(f["data"].keys()) == ["demo_0", "demo_1"]
-        assert f["data/demo_0"].attrs["num_samples"] == 3
-        assert f["data/demo_1"].attrs["num_samples"] == 2
-        assert _frame_ids(f, "demo_1") == [10, 11]
+        assert f["data/demo_0"].attrs["num_samples"] == 2
+        assert f["data/demo_1"].attrs["num_samples"] == 1
+        assert _frame_ids(f, "demo_1") == [10]
     assert _pending_dirs(storage) == []
 
 
@@ -383,13 +396,13 @@ def test_render_throttle_reuses_previous_frame(tmp_path: Path) -> None:
     """模拟 env.render 按 fps 限频：每 3 步只渲染 1 步，未渲染的步复用上一帧。"""
     storage, env, manager = _make_storage(tmp_path)
     _record(storage, env, manager, list(range(7)), rendered={0, 3, 6})
-    assert storage.get_collected_frame_count() == 7
+    assert storage.get_collected_frame_count() == 6
     assert storage.save_data() == "demo_0"
     storage.close()
 
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
-        assert _frame_ids(f, "demo_0") == [0, 0, 0, 3, 3, 3, 6]
-        assert f["data/demo_0"].attrs["num_samples"] == 7
+        assert _frame_ids(f, "demo_0") == [0, 0, 0, 3, 3, 3]
+        assert f["data/demo_0"].attrs["num_samples"] == 6
 
 
 def test_steps_before_first_frame_align_to_first_frame(tmp_path: Path) -> None:
@@ -399,7 +412,7 @@ def test_steps_before_first_frame_align_to_first_frame(tmp_path: Path) -> None:
     storage.save_data()
     storage.close()
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
-        assert _frame_ids(f, "demo_0") == [2, 2, 2, 3]
+        assert _frame_ids(f, "demo_0") == [2, 2, 2]
 
 
 def test_primer_frame_is_offset_not_data(tmp_path: Path) -> None:
@@ -411,21 +424,21 @@ def test_primer_frame_is_offset_not_data(tmp_path: Path) -> None:
     _record(storage, env, manager, [1, 2, 3, 4])
     assert storage.save_data() == "demo_0"
     storage.close()
-    # 若不按 primer_count 偏移，会错位成 [0, 1, 2, 3]
+    # 若不按 primer_count 偏移，会错位成 [0, 1, 2]
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
-        assert _frame_ids(f, "demo_0") == [1, 2, 3, 4]
+        assert _frame_ids(f, "demo_0") == [1, 2, 3]
 
 
 def test_duplicate_simulate_index_keeps_both_rows(tmp_path: Path) -> None:
     """物理步被跳过时 manager 以相同 k 重复调用：两行都保留，共用同一帧。"""
     storage, env, manager = _make_storage(tmp_path)
     _record(storage, env, manager, [3, 3, 4])
-    assert storage.get_collected_frame_count() == 3
+    assert storage.get_collected_frame_count() == 2
     storage.save_data()
     storage.close()
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
-        assert _frame_ids(f, "demo_0") == [3, 3, 4]
-        assert f["data/demo_0/obs/action_joint_position"].shape[0] == 3
+        assert _frame_ids(f, "demo_0") == [3, 3]
+        assert f["data/demo_0/obs/action_joint_position"].shape[0] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +477,7 @@ def test_unrendered_last_step_uses_latest_frame_as_range_end(tmp_path: Path) -> 
     storage.close()  # 不依赖后续帧即可写完
     assert storage.saved_demos == ["demo_0"]
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
-        assert _frame_ids(f, "demo_0") == [0, 0, 0, 3, 3, 3, 3]
+        assert _frame_ids(f, "demo_0") == [0, 0, 0, 3, 3, 3]
 
 
 def test_remux_timeout_fails_job_without_hanging(tmp_path: Path) -> None:
@@ -541,9 +554,9 @@ def test_append_creates_demo_2(tmp_path: Path) -> None:
 
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
         assert sorted(f["data"].keys()) == ["demo_0", "demo_1", "demo_2"]
-        assert f["data/demo_2/obs/action_joint_position"][1][0] == pytest.approx(21.0)
+        assert f["data/demo_2/obs/action_joint_position"][0][0] == pytest.approx(20.0)
         assert json.loads(f["data/demo_2"].attrs["task_description"]) == "task 2"
-        assert _frame_ids(f, "demo_2") == [20, 21]
+        assert _frame_ids(f, "demo_2") == [20]
 
 
 def test_schema_mismatch_fails_job_and_keeps_main_file(tmp_path: Path) -> None:
@@ -651,7 +664,8 @@ def test_missing_action_key_raises(tmp_path: Path) -> None:
     # 自定义 action_keys 可以只取位置
     storage, env, _manager = _make_storage(tmp_path, action_keys=(POS_KEY,))
     storage.collection_data(_obs(0.0), env, simulate_index=0, command_targets={POS_KEY: np.ones((2, 3))})
-    assert storage.get_collected_frame_count() == 1
+    # 首行 obs 只缓存不成行，等下一步命令
+    assert storage.get_collected_frame_count() == 0
     storage.close()
 
 
@@ -696,8 +710,9 @@ def test_compression_round_trip(tmp_path: Path, compression) -> None:
     with h5py.File(storage.hdf5_absolute_path, "r") as f:
         for camera in RGB_CAMERAS:
             images = f[f"data/demo_0/obs/{camera}_image"]
-            assert images.shape == (6, *IMAGE_SHAPE)
+            assert images.shape == (5, *IMAGE_SHAPE)
             assert images.compression == compression
             assert images.chunks == (1, *IMAGE_SHAPE)
             for k, frame in frames.items():
-                assert np.array_equal(images[k], frame)
+                if k < 5:  # 末步没有下一步命令，不成行
+                    assert np.array_equal(images[k], frame)

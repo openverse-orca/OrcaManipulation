@@ -105,6 +105,8 @@ def main():
 
         orca_logger.info("Creating data storage")
         data_storage.set_video_path("video")
+        # 视频按固定 30 FPS 写 PTS（与 render_fps 一致）；None 则按实际时间戳写
+        data_storage.video_fps = 30
 
         orca_logger.info("Creating data collection manager")
         data_collection_manager = DataCollectionManager(

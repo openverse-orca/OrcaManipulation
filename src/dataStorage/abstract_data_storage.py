@@ -34,6 +34,8 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         dataset_path: 数据集保存根目录。
         robot_profile: 机器人型号 profile（提供 ``obs_callback`` / ``build_state``
             / ``state_dim`` / ``state_names``）。
+        video_fps: 保存视频时的固定帧率。``None``（默认）按每帧实际时间戳写
+            PTS（可变帧率）；设为正数时按固定帧间隔写 PTS（恒定帧率）。
     """
 
     def __init__(
@@ -59,6 +61,9 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         self.video_path = video_path
         self.metadata_path = metadata_path
         self.data: dict = {}
+
+        # 保存视频时写 PTS 的固定帧率；None 表示按每帧实际时间戳写（可变帧率）
+        self.video_fps: float | None = None
 
         # 相机配置：由子类或外部脚本通过 ``setup_cameras`` 注入。
         # 格式：{camera_name: {属性键值对}}，例如
@@ -166,7 +171,8 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
         对每个已配置的相机，根据其 ``capture_rgb`` / ``capture_depth`` /
         ``capture_normal`` / ``capture_object_color`` 配置
         调用 ``env.save_streaming``，将 ``[episode_start_sim_idx,
-        episode_end_sim_idx]`` 区间保存为独立 MP4 文件。
+        episode_end_sim_idx]`` 区间保存为独立 MP4 文件。视频 PTS 的帧率由
+        ``self.video_fps`` 决定：``None`` 按实际时间戳，正数则固定帧率。
 
         本方法为内部方法，由 ``save_data`` 在任务成功保存数据时调用。
         若未通过 ``setup_cameras`` 配置相机，或未通过
@@ -183,7 +189,6 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
 
         start_sim_idx = getattr(self, "_episode_start_sim_idx", None)
         end_sim_idx = getattr(self, "_episode_end_sim_idx", None)
-        episode_index = getattr(self, "_episode_index", 0)
 
         if start_sim_idx is None or end_sim_idx is None:
             # episode 未完整录制（未调用 start/stop），跳过
@@ -203,7 +208,8 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
             ]
 
             for cam_type in cam_types_to_save:
-                file_name = f"{camera_name}_{cam_type}_episode_{episode_index:03d}.mp4"
+                # 每个 episode 有独立的 unit 目录，文件名无需再带 episode 序号
+                file_name = f"{camera_name}_{cam_type}.mp4"
                 file_path = os.path.join(video_dir, file_name)
                 try:
                     future = env.save_streaming(
@@ -212,6 +218,7 @@ class AbstractDataStorage(metaclass=abc.ABCMeta):
                         file_path=file_path,
                         start_simulate_index=start_sim_idx,
                         end_simulate_index=end_sim_idx,
+                        fps=self.video_fps,
                     )
                     result = future.result()
                     cam_results[cam_type] = result
@@ -329,6 +336,8 @@ class Hdf5DataStorage(AbstractDataStorage):
         self.data["time_step"] = []
         # 每个控制步的仿真步索引，仅用于保存时对齐视频帧号，不落盘
         self._step_sim_indices: list[int] = []
+        # 末行的命令位是否还在等待下一步命令回填（见 collection_data 行契约）
+        self._command_row_pending = False
         # HDF5 per-episode UUID 目录管理（LeRobot 不需要这套路径逻辑）
         self.current_unit_path: str | None = None
         self.get_next_unit_path()
@@ -378,9 +387,12 @@ class Hdf5DataStorage(AbstractDataStorage):
                         command_targets: dict | None = None, **kwargs):
         """按 key 追加到 ``self.data[key]`` 列表，追加 ``env.data.time``。
 
-        ``command_targets`` 为数采管理器在 run_controllers 后采集的命令目标
-        快照（键为数据集路径，如 ``/action/end/target_position``），与 obs
-        同帧追加落盘；为 None 时行为与原先完全一致。
+        行契约：第 i 行 = (obs_i, command_{i+1})，与 LeRobot / RLDS / Robomimic
+        的 ``action[i] = command[i+1]`` 移位一致。第 i 步的 ``command_targets``
+        是数采管理器在 run_controllers 后采集的命令快照（键为数据集路径，如
+        ``/action/end/target_position``），它是产生 obs_i 的命令；这里把它回填到
+        上一行，本行的命令位留空，由下一步调用回填。末行没有下一步命令，
+        ``save_data`` 时整行丢弃。
 
         ``simulate_index`` 为当前控制步的仿真步索引，与 ``time_step`` 同帧
         记到 ``self._step_sim_indices``（不落盘），``save_data`` 时用它把每个
@@ -388,7 +400,12 @@ class Hdf5DataStorage(AbstractDataStorage):
         """
         simulate_index = kwargs.get("simulate_index")
         if command_targets:
-            data = {**data, **command_targets}
+            for key, value in command_targets.items():
+                rows = self.data.setdefault(key, [])
+                if rows:
+                    rows[-1] = value  # 回填：上一行 obs 配上下一步命令
+                rows.append(None)     # 本行命令位，待下一步回填
+            self._command_row_pending = True
         for key, value in data.items():
             if key not in self.data:
                 self.data[key] = []
@@ -397,11 +414,22 @@ class Hdf5DataStorage(AbstractDataStorage):
         if simulate_index is not None:
             self._step_sim_indices.append(simulate_index)
 
+    def _drop_pending_command_row(self) -> None:
+        """丢弃最后一行：它没有下一步命令可配（与 LeRobot / RLDS 丢弃末帧行一致）。"""
+        if not self._command_row_pending:
+            return
+        for rows in self.data.values():
+            rows.pop()
+        if self._step_sim_indices:
+            self._step_sim_indices.pop()
+        self._command_row_pending = False
+
     def save_data(self, env: OrcaGymLocalEnv | None = None, **kwargs):
         """保存数据（含视频流）。
 
-        先调用 ``_save_data`` 写 HDF5，再保存 episode 区间的视频流为 MP4，
-        最后写入 task/scene 元信息和每个控制步对应的视频帧号。
+        先调用 ``_save_data`` 写 HDF5，再保存 episode 区间的视频流为 MP4
+        （帧率由 ``video_fps`` 决定），最后写入 task/scene 元信息和每个控制步
+        对应的视频帧号。
 
         视频帧号写在 ``video_frame_index/<camera_name>/<cam_type>``，长度与
         ``time_step`` 相同：第 i 行是第 i 个控制步对应的 MP4 帧号。控制频率
@@ -418,6 +446,7 @@ class Hdf5DataStorage(AbstractDataStorage):
             **kwargs: 可含 ``task_info`` / ``scene_info`` /
                 ``task_description`` 等。
         """
+        self._drop_pending_command_row()
         self._save_data(**kwargs)
 
         # 任务成功保存数据后，保存 episode 区间的视频流为 MP4
@@ -474,16 +503,21 @@ class Hdf5DataStorage(AbstractDataStorage):
         os.makedirs(os.path.dirname(hdf5_path), exist_ok=True)
 
         with h5py.File(hdf5_path, 'w') as f:
+            dataset_attrs = self._robot_profile.dataset_attrs
             for key, value in self.data.items():
-                self.create_dataset(
+                ds = self.create_dataset(
                     f, key, data=np.array(value),
                     compression="gzip", compression_opts=4,
                 )
+                # 列名等属性由 profile 声明（如每列对应的关节 / actuator 名）
+                if key in dataset_attrs:
+                    ds.attrs.update(dataset_attrs[key])
 
     def clear_data(self):
         """清空 data，删 unit_path，重置。"""
         self.data = {"time_step": []}
         self._step_sim_indices = []
+        self._command_row_pending = False
         # 重置 episode 录制索引，避免下次 save_data 误用上一集的区间
         self._episode_start_sim_idx = None
         self._episode_end_sim_idx = None

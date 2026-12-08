@@ -8,7 +8,7 @@
 
     steps: Dataset({
         observation: {state: (D,) float32, <image_key>: Image(H, W, 3) uint8, ...},
-        action: (D,) float32,            # next-step 移位：action[i] = state[i+1]
+        action: (A,) float32,            # 控制器命令（臂命令快照 + 夹爪 ctrl）
         language_instruction: string,    # 任务描述
         is_first / is_last / is_terminal: bool,
     }),
@@ -16,7 +16,7 @@
 
 image key 与 LeRobot 一致：color → ``{camera}``，depth → ``{camera}_depth``，
 normal → ``{camera}_normal``，object_color → ``{camera}_object_color``。
-最后一帧没有 next-state 可作 action，落盘时丢弃（与 LeRobot 约定相同）。
+最后一帧没有下一步命令可用，落盘时丢弃（与 LeRobot 约定相同）。
 
 写入模型（流式后台构建）：
     TFDS 的 ``GeneratorBasedBuilder`` 只能一次性 ``download_and_prepare``，不能增量
@@ -109,6 +109,8 @@ class RldsFeaturesSpec:
 
     state_dim: int
     state_names: list[str]
+    action_dim: int
+    action_names: list[str]
     image_keys: list[str]
     image_shape: tuple[int, int, int]  # (H, W, 3)
     image_encoding: str  # "png" | "jpeg"
@@ -137,17 +139,16 @@ def _build_features(tfds, spec: RldsFeaturesSpec):
             ),
         },
         "action": tfds.features.Tensor(
-            shape=(spec.state_dim,),
+            shape=(spec.action_dim,),
             dtype=np.float32,
-            doc="Next-step state (same layout as observation.state)",
+            doc=f"Controller command: {', '.join(spec.action_names)}",
         ),
         "language_instruction": tfds.features.Text(doc="Task description"),
         "is_first": tfds.features.Scalar(dtype=np.bool_, doc="First step of the episode"),
         "is_last": tfds.features.Scalar(dtype=np.bool_, doc="Last step of the episode"),
         "is_terminal": tfds.features.Scalar(
             dtype=np.bool_,
-            doc="Last stored step. Its action is the episode's final state "
-                "(next-step shift); the final observation itself is not stored",
+            doc="Last stored step; the step after it has no stored command",
         ),
     }
     for key in spec.image_keys:
@@ -269,6 +270,8 @@ class RldsDatasetWriter:
         cameras_conf: dict,
         state_dim: int,
         state_names: list[str],
+        action_dim: int,
+        action_names: list[str],
         max_pending_episodes: int = 1,
         image_encoding: str = "png",
     ) -> "RldsDatasetWriter":
@@ -282,6 +285,8 @@ class RldsDatasetWriter:
                 ``height`` / ``width``，假设所有相机分辨率一致）。
             state_dim: state / action 向量维度。
             state_names: state 列名（写入 feature doc）。
+            action_dim: action 向量维度。
+            action_names: action 列名（写入 feature doc）。
             max_pending_episodes: 等待后台构建的 episode 上限，超过后
                 ``flush_episode`` 阻塞主线程。每个待处理 episode 会占用其原始
                 图像大小的内存。
@@ -324,6 +329,8 @@ class RldsDatasetWriter:
         spec = RldsFeaturesSpec(
             state_dim=state_dim,
             state_names=state_names,
+            action_dim=action_dim,
+            action_names=action_names,
             image_keys=image_keys,
             image_shape=image_shape,
             image_encoding=image_encoding,
@@ -570,8 +577,8 @@ class RldsDataStorage(AbstractDataStorage):
         3. 任务成功 → ``save_data``：``flush_episode`` 入队，后台线程写 TFDS
         4. 任务失败 → ``clear_data``：``discard_episode`` + 重置状态
 
-    action 采用 next-step 移位约定（``action[i] = state[i+1]``），第一帧只缓存
-    不提交，最后一帧无 action 可用、落盘时丢弃。
+    action 采用 next-step 移位约定（``action[i] = command[i+1]``，command 为控制器
+    命令），第一帧只缓存不提交，最后一帧无下一步命令可用、落盘时丢弃。
     """
 
     def __init__(
@@ -603,6 +610,24 @@ class RldsDataStorage(AbstractDataStorage):
     def state_names(self) -> list[str]:
         """state 列名（委托给 profile）。"""
         return self._robot_profile.state_names
+
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        """从控制器命令快照组装 action 向量（委托给 profile）。"""
+        if command_targets is None:
+            raise ValueError(
+                "command_targets 为 None：没有控制器提供命令快照，无法组装 action"
+            )
+        return self._robot_profile.build_action(obs, command_targets)
+
+    @property
+    def action_dim(self) -> int:
+        """action 维度（委托给 profile）。"""
+        return self._robot_profile.action_dim
+
+    @property
+    def action_names(self) -> list[str]:
+        """action 列名（委托给 profile）。"""
+        return self._robot_profile.action_names
 
     @property
     def buffered_frame_count(self) -> int:
@@ -652,7 +677,8 @@ class RldsDataStorage(AbstractDataStorage):
         Args:
             data: ``obs_callback`` 返回的观测字典。
             env: OrcaGym 环境。
-            **kwargs: 必须含 ``simulate_index``（当前物理仿真步索引）。
+            **kwargs: 必须含 ``simulate_index``（当前物理仿真步索引）和
+                ``command_targets``（控制器命令快照）。
         """
         if self._rlds_writer is None or self._rlds_env is None or self._rlds_primary_camera is None:
             return
@@ -661,12 +687,13 @@ class RldsDataStorage(AbstractDataStorage):
             return
 
         state_cur = self.build_state(data)
+        action_cur = self.build_action(data, kwargs.get("command_targets"))
         # 帧配对契约：manager 在 env.step(k) 之后、render(k) 之前调用本方法，
-        # 第 k 帧画面对应 state_k。一步 = (state_i, 帧_i, action=state_{i+1})，
+        # 第 k 帧画面对应 state_k。一步 = (state_i, 帧_i, action=command_{i+1})，
         # 取帧必须用"上一步"的 simulate_index；用当前值会让图像领先 state 一帧。
         if self._rlds_prev_state is not None:
             self._submit_frame_task(
-                self._rlds_prev_state, state_cur, self._rlds_prev_sim_idx
+                self._rlds_prev_state, action_cur, self._rlds_prev_sim_idx
             )
         self._rlds_prev_state = state_cur
         self._rlds_prev_sim_idx = simulate_index

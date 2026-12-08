@@ -1,6 +1,6 @@
 """RldsDatasetWriter / RldsDataStorage 单元测试。
 
-覆盖：多相机同步取帧 → next-step 移位 → 后台 TFDS 构建 → tfds 读取回放校验，
+覆盖：多相机同步取帧 → 控制器命令 action 的 next-step 移位 → 后台 TFDS 构建 → tfds 读取回放校验，
 以及重复创建、体积超限、非法参数、坏帧丢弃等边界场景。
 
 不依赖真实 env：用同步执行回调的 FakeRecorderManager 模拟
@@ -56,6 +56,18 @@ class _FakeProfile(RobotProfile):
     def state_names(self) -> list[str]:
         return ["a", "b", "c", "d"]
 
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        """action 取命令快照，便于构造可预测的序列。"""
+        return np.asarray(command_targets["/action/end/target_position"], dtype=np.float32).flatten()
+
+    @property
+    def action_dim(self) -> int:
+        return 3
+
+    @property
+    def action_names(self) -> list[str]:
+        return ["x", "y", "z"]
+
 
 class _FakeRecorderManager:
     """模拟 ``VideoRecorderManager.submit_task``：同步执行任务回调并返回 future。"""
@@ -89,11 +101,19 @@ def _state(value: float) -> np.ndarray:
     return np.full(4, value, dtype=np.float32)
 
 
+def _command(value: float) -> dict[str, np.ndarray]:
+    """第 ``value`` 步的控制器命令快照（末端目标位置 (1, 3)）。"""
+    return {"/action/end/target_position": np.full((1, 3), value, dtype=np.float32)}
+
+
 def _record_steps(storage: RldsDataStorage, env, start_sim_idx: int, num_steps: int, base: float) -> int:
-    """提交 ``num_steps`` 步（state = base + i），返回下一个 simulate_index。"""
+    """提交 ``num_steps`` 步（state = base + i，command = 10 * (base + i)），返回下一个 simulate_index。"""
     sim_idx = start_sim_idx
     for i in range(num_steps):
-        storage.collection_data({"state": _state(base + i)}, env, simulate_index=sim_idx)
+        storage.collection_data(
+            {"state": _state(base + i)}, env, simulate_index=sim_idx,
+            command_targets=_command(10 * (base + i)),
+        )
         sim_idx += 1
     return sim_idx
 
@@ -108,6 +128,8 @@ def _make_storage(tmp_path: Path, data_dir: Path, image_shape: tuple[int, ...] =
         cameras_conf=CAMERAS_CONF,
         state_dim=storage.state_dim,
         state_names=storage.state_names,
+        action_dim=storage.action_dim,
+        action_names=storage.action_names,
         **writer_kwargs,
     )
     storage.configure_rlds(env=env, cameras_conf=CAMERAS_CONF, writer=writer, task=TASK)
@@ -143,7 +165,7 @@ def test_record_build_and_reload(tmp_path: Path) -> None:
 
     # 三集：第 1 集成功、第 2 集失败被丢弃、第 3 集成功
     sim_idx = _record_steps(storage, env, 0, 5, base=0.0)
-    assert storage.get_collected_frame_count() == 4  # 5 帧含 1 帧 next-state 移位
+    assert storage.get_collected_frame_count() == 4  # 5 帧含 1 帧 next-step 移位
     storage.save_data(env=env)
 
     sim_idx = _record_steps(storage, env, sim_idx, 4, base=100.0)
@@ -168,9 +190,13 @@ def test_record_build_and_reload(tmp_path: Path) -> None:
     assert len(episodes[1]["action"]) == 2
 
     ep0 = episodes[0]
-    # action[i] == state[i+1]（next-step 移位）
+    # action[i] == command[i+1]（next-step 移位；action 是控制器命令，不是 state）
+    assert ep0["action"].shape == (4, 3)
     assert np.allclose(ep0["observation"]["state"], np.stack([_state(v) for v in range(4)]))
-    assert np.allclose(ep0["action"], np.stack([_state(v) for v in range(1, 5)]))
+    assert np.allclose(
+        ep0["action"],
+        np.stack([_command(10 * v)["/action/end/target_position"][0] for v in range(1, 5)]),
+    )
     assert ep0["is_first"].tolist() == [True, False, False, False]
     assert ep0["is_last"].tolist() == [False, False, False, True]
     assert ep0["is_terminal"].tolist() == [False, False, False, True]
@@ -185,7 +211,7 @@ def test_record_build_and_reload(tmp_path: Path) -> None:
 
     # 每帧为每个开启的相机流各提交一个 task（rgb + depth），共 4 + 3 + 2 = 9 帧
     assert len(manager.submitted) == 9 * 2
-    # 帧配对：第 k 帧画面是 state_k，一步 = (state_i, 帧_i, action=state_{i+1})，
+    # 帧配对：第 k 帧画面是 state_k，一步 = (state_i, 帧_i, action=command_{i+1})，
     # 所以第 1 集（sim_idx 0..4）取的是上一步的帧 0..3
     first_episode_idx = sorted({idx for _name, idx, _kind in manager.submitted[: 4 * 2]})
     assert first_episode_idx == [0, 1, 2, 3]
@@ -204,7 +230,7 @@ def test_record_build_and_reload(tmp_path: Path) -> None:
             dataset_name="orca_rlds_test",
             cameras_conf=CAMERAS_CONF,
             state_dim=4,
-            state_names=["a", "b", "c", "d"],
+            state_names=["a", "b", "c", "d"], action_dim=3, action_names=["x", "y", "z"],
         )
 
 
@@ -249,6 +275,8 @@ def test_disabled_leading_camera_is_skipped(tmp_path: Path) -> None:
         cameras_conf=cameras_conf,
         state_dim=storage.state_dim,
         state_names=storage.state_names,
+        action_dim=storage.action_dim,
+        action_names=storage.action_names,
     )
     assert writer.image_shape == (6, 8, 3)
     assert writer.image_keys == ["camera_head"]
@@ -268,7 +296,7 @@ def test_disabled_leading_camera_is_skipped(tmp_path: Path) -> None:
             dataset_name="orca_rlds_depth_only",
             cameras_conf={"camera_head": {"capture_rgb": False, "capture_depth": True}},
             state_dim=4,
-            state_names=["a", "b", "c", "d"],
+            state_names=["a", "b", "c", "d"], action_dim=3, action_names=["x", "y", "z"],
         )
     # 分辨率不一致的相机配置：schema 只有一个 shape，必须在创建时拦截
     with pytest.raises(ValueError, match="分辨率不一致"):
@@ -280,7 +308,7 @@ def test_disabled_leading_camera_is_skipped(tmp_path: Path) -> None:
                 "camera_wrist": {"width": 4, "height": 3, "capture_rgb": True},
             },
             state_dim=4,
-            state_names=["a", "b", "c", "d"],
+            state_names=["a", "b", "c", "d"], action_dim=3, action_names=["x", "y", "z"],
         )
 
 
@@ -306,7 +334,7 @@ def test_close_ignores_keyboard_interrupt(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_invalid_arguments_rejected(tmp_path: Path) -> None:
-    common = dict(cameras_conf=CAMERAS_CONF, state_dim=4, state_names=["a", "b", "c", "d"])
+    common = dict(cameras_conf=CAMERAS_CONF, state_dim=4, state_names=["a", "b", "c", "d"], action_dim=3, action_names=["x", "y", "z"])
     with pytest.raises(ValueError):
         RldsDatasetWriter.create(data_dir=str(tmp_path), dataset_name="Bad-Name", **common)
     # 以数字开头的名字 TFDS 能构建，但之后 tfds.load 解析失败
@@ -328,7 +356,7 @@ def test_invalid_arguments_rejected(tmp_path: Path) -> None:
             dataset_name="ok_name",
             cameras_conf={"camera_head": {"capture_rgb": False}},
             state_dim=4,
-            state_names=["a", "b", "c", "d"],
+            state_names=["a", "b", "c", "d"], action_dim=3, action_names=["x", "y", "z"],
         )
 
 

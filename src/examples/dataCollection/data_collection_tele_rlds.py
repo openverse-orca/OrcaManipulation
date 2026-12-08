@@ -469,6 +469,8 @@ def main() -> None:
             cameras_conf=cameras_conf,
             state_dim=storage.state_dim,
             state_names=storage.state_names,
+            action_dim=storage.action_dim,
+            action_names=storage.action_names,
             max_pending_episodes=args.max_pending_episodes,
             image_encoding=args.image_encoding,
         )
