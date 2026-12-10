@@ -15,7 +15,7 @@ orca_log = OrcaLog.get_instance()
 
 class SceneManager:
     def __init__(self, grpc_addr: str, config: dict = {}, env: OrcaGymLocalEnv = None, init_env_callback = None):
-        self._scene = OrcaGymScene(grpc_addr)
+        self._scene = OrcaGymScene(grpc_addr, "127.0.0.1:50151")
         self._config = config
         self._config_check()
         self._init_env_callback = init_env_callback
@@ -23,6 +23,9 @@ class SceneManager:
         self._first_spawn_actor = True
         self._light_random_cycle = self._config.get("light", {}).get("random", {}).get("cycle", 20)
         self._pending_light_infos = {}
+        self._spawned_light_names = []
+        # 已有 actor/灯光属性随机化前的基线（惰性拍取，restore/close 时回写复原）
+        self._existing_property_baseline = {}
 
         self.env = env
         self.scene_info = {}
@@ -100,7 +103,9 @@ class SceneManager:
                     # 随机挑选pick_nums索引，从range(len(actor_names))中挑选
                     joints = self.get_actors_joints_in_env()
                     joints_dof = self._config.get("actor", {}).get("joints_dof", [])
+                    actor_names = self._config.get("actor", {}).get("names", [])
                     pick_indices = np.random.choice(range(len(joints)), pick_nums, replace=False)
+                    placed_actor_names: list[str] = []
                     for i in pick_indices:
                         joint_name = joints[i]
                         in_scene_actors.append(joint_name)
@@ -122,12 +127,57 @@ class SceneManager:
                         elif dof == 1:
                             bound = random_config.get("one_dof", {}).get("bound")
                             qpos_bound = np.concatenate([bound])
-                        qpos = get_random_qpos(qpos_bound, dof)
+                        qpos = self._sample_qpos_without_overlap(
+                            joint_name, actor_names[i], qpos_bound, dof, placed_actor_names)
+                        placed_actor_names.append(actor_names[i])
                         orca_log.info(f"set actor qpos: {joint_name}, {qpos}")
-                        self.set_actor_qpos(joint_name, qpos)
-                        self.env.mj_forward()
         
         self.serialize_scene(in_scene_actors)
+
+    # 穿透重采样上限，防止极端配置下死循环
+    MAX_OVERLAP_RESAMPLE = 10
+
+    def _sample_qpos_without_overlap(self, joint_name: str, actor_name: str, qpos_bound: np.ndarray,
+                                     dof: int, placed_actor_names: list[str]) -> np.ndarray:
+        """
+        采样物体位姿并校验与已放置物体无几何穿插，重叠则重采样。
+        与货架/背景等静态几何的接触属正常接触，不触发重采样。
+        """
+        qpos = get_random_qpos(qpos_bound, dof)
+        self.set_actor_qpos(joint_name, qpos)
+        self.env.mj_forward()
+        for attempt in range(self.MAX_OVERLAP_RESAMPLE):
+            if not self._is_overlapping_with_actors(actor_name, placed_actor_names):
+                return qpos
+            orca_log.info(f"actor {actor_name} overlaps with placed actors, resampling attempt {attempt + 1}")
+            qpos = get_random_qpos(qpos_bound, dof)
+            self.set_actor_qpos(joint_name, qpos)
+            self.env.mj_forward()
+        orca_log.warning(
+            f"actor {actor_name} still overlaps after {self.MAX_OVERLAP_RESAMPLE} resamples, "
+            "consider enlarging actor.random bound_position")
+        return qpos
+
+    def _is_overlapping_with_actors(self, actor_name: str, placed_actor_names: list[str]) -> bool:
+        """通过 MuJoCo 接触检测判断物体是否与已放置的物体发生穿插。"""
+        if not placed_actor_names:
+            return False
+        for contact in self.env.query_contact_simple():
+            body1 = self.env.model.get_geom_body_name(contact["Geom1"])
+            body2 = self.env.model.get_geom_body_name(contact["Geom2"])
+            # 命名空间约定：spawned actor 的 body 名携带 "{actor_name}_" 前缀
+            new_actor_involved = (self._body_belongs_to_actor(body1, actor_name)
+                                  or self._body_belongs_to_actor(body2, actor_name))
+            if not new_actor_involved:
+                continue
+            other_body = body2 if self._body_belongs_to_actor(body1, actor_name) else body1
+            if any(self._body_belongs_to_actor(other_body, name) for name in placed_actor_names):
+                return True
+        return False
+
+    @staticmethod
+    def _body_belongs_to_actor(body_name: str, actor_name: str) -> bool:
+        return body_name == actor_name or body_name.startswith(actor_name + "_")
 
     def reset_actor_pos(self):
         joints_dof = self._config.get("actor", {}).get("joints_dof", [])
@@ -138,34 +188,77 @@ class SceneManager:
             if dof == 6:
                 self.set_actor_qpos(joint_name, [100000, 100000, 1, 1, 0, 0, 0])
 
+    def _cleanup_residual_spawns(self) -> None:
+        """删除场景中与 spawn 配置名单同名的残留实体（actor/灯光，存在即删）。
+
+        os._exit/kill 等退出路径绕过一切清理钩子时，名单内实体会残留在
+        常驻引擎进程并冻结上一会话的随机位姿；spawn 前删净可让位姿按本次
+        配置重新随机，且垃圾不跨会话累积。单条失败记 warning 不阻断，
+        spawn_actors/spawn_lights 的 skip 逻辑为清场失败的兜底。
+        """
+        residual_names = (
+            self._config.get("actor", {}).get("names", [])
+            + self._config.get("light", {}).get("names", [])
+        )
+        if not residual_names:
+            return
+        existing_paths = set(self._scene.get_actors())
+        for name in residual_names:
+            if f"/{name}" not in existing_paths:
+                continue
+            try:
+                self._scene.delete_actor(f"/{name}")
+                orca_log.warning(f"deleted residual '{name}' left by a previous session")
+            except Exception as e:
+                orca_log.warning(f"delete residual '{name}' failed: {e}")
+
+    def cleanup_spawned(self) -> None:
+        """退出清场（尽力而为）：删除名单内全部实体并复原已有属性基线。
+
+        与 close(auto_restore=True) 的基线复原语义不同：场景快照基线在
+        创建时惰性捕获、可能已含历史残留，restore 会把本次删除的残留
+        补建回来；故退出清场走"只删名单"语义，确保引擎回到脚本运行前
+        的干净状态。供退出路径在进程结束前调用，异常由调用方兜底。
+        """
+        self._cleanup_residual_spawns()
+        self.restore_existing_properties()
+
     def spawn_scene(self):
-        #将所有的actor加入到场景中
-        if self.is_update_light():
+        first_spawn = self._first_spawn_actor
+        if first_spawn:
+            # 历史会话异常退出会让名单内实体残留在常驻引擎（见方法 docstring）
+            self._cleanup_residual_spawns()
+            # actor 会进导出 XML：首建必须 publish 才能进入仿真
             self.publish_scene_without_init_env()
+            self._first_spawn_actor = False
             self.spawn_actors()
-            self.spawn_lights()
             self.publish_scene()
+
+        if self.is_update_light():
+            # 灯光不进导出 XML 列表：add/delete/属性写入经 edit 通道即时生效，无需 publish
+            self.spawn_lights()
             self.apply_light_info()
             self.set_actor_material()
-            self._first_spawn_actor = False
-        if self._first_spawn_actor:
-            self.publish_scene_without_init_env()
-            self._first_spawn_actor = False
-            self.spawn_actors()
-            self.publish_scene()
+        elif first_spawn:
             self.set_actor_material()
-            
+
+        self.randomize_existing_scene()
         self._random_count += 1
 
     def spawn_actors(self):
         actor_names = self._config.get("actor", {}).get("names", [])
         actor_spawnables = self._config.get("actor", {}).get("spawnable", [])
         joints_dof = self._config.get("actor", {}).get("joints_dof", [])
+        # 残留清场失败的兜底：同名实体仍在则跳过，避免 EditServiceError 中断流程
+        existing_actor_paths = set(self._scene.get_actors())
         # 初始位置为无穷远
         for i in range(len(actor_names)):
             dof = joints_dof[i]
             actor_name = actor_names[i]
             actor_spawnable = actor_spawnables[i]
+            if f"/{actor_name}" in existing_actor_paths:
+                orca_log.warning(f"actor '{actor_name}' already exists in scene, skip spawning")
+                continue
             orca_log.info(f"spawn actor: {actor_name}, {actor_spawnable}")
             if dof == 6:
                 self.add_actor(actor_name, actor_spawnable, [100000, 100000, 1], [0, 0, 0, 1])
@@ -178,8 +271,8 @@ class SceneManager:
 
 
     def set_actor_material(self):
-        random_material = self._config.get("actor", {}).get("random", {}).get("material", False) 
-        orca_log.info(f"random_material is {random_material}")    
+        random_material = self._config.get("actor", {}).get("random", {}).get("material", False)
+        orca_log.info(f"random_material is {random_material}")
         if not random_material:
             return
         actor_names = self._config.get("actor", {}).get("names", [])
@@ -187,6 +280,69 @@ class SceneManager:
             actor_name = actor_names[i]
             base_color = MaterialInfo(get_random_material())
             self._scene.set_material_info(actor_name, base_color)
+
+    def randomize_existing_scene(self):
+        """对场景中已有 actor/灯光做属性随机化（材质、灯光颜色/强度）。
+
+        属性写入经 edit 通道即时生效、不进导出 XML，无需 publish；
+        每个 episode 随 spawn_scene 节拍调用一次。首次写入前惰性拍取
+        基线，供 restore_scene/close 复原。
+        """
+        baseline = self._existing_property_baseline
+
+        existing_actor_config = self._config.get("actor", {}).get("existing", {})
+        existing_actor_names = existing_actor_config.get("names", [])
+        if existing_actor_config.get("random", {}).get("material", False):
+            for actor_name in existing_actor_names:
+                try:
+                    material_baseline = baseline.setdefault("material", {})
+                    if actor_name not in material_baseline:
+                        material_baseline[actor_name] = self._scene.get_material_info(actor_name)
+                    self._scene.set_material_info(actor_name, MaterialInfo(get_random_material()))
+                    orca_log.info(f"randomize existing actor material: {actor_name}")
+                except Exception as e:
+                    orca_log.warning(f"randomize material on existing actor '{actor_name}' failed: {e}")
+
+        existing_light_config = self._config.get("light", {}).get("existing", {})
+        existing_light_names = existing_light_config.get("names", [])
+        light_random = existing_light_config.get("random", {})
+        intensity_range = light_random.get("intensity", None)
+        color_range = light_random.get("color", None)
+        if existing_light_names and (intensity_range is not None or color_range is not None):
+            for light_name in existing_light_names:
+                try:
+                    light_baseline = baseline.setdefault("light", {})
+                    if light_name not in light_baseline:
+                        light_baseline[light_name] = self._scene.get_light_info(light_name)
+                    intensity, color = get_random_light_info(
+                        intensity_range if intensity_range is not None else [1.0, 1.0],
+                        color_range,
+                    )
+                    self._scene.set_light_info(light_name, LightInfo(color, intensity))
+                    orca_log.info(
+                        f"randomize existing light info: {light_name}, intensity={intensity}, color={color}"
+                    )
+                except Exception as e:
+                    orca_log.warning(f"randomize info on existing light '{light_name}' failed: {e}")
+
+    def restore_existing_properties(self):
+        """把随机化过的已有 actor 材质/灯光属性回写到基线（尽力而为）。
+
+        未拍取过基线时为 no-op；单条失败记 warning 不阻断其余复原。
+        """
+        baseline = self._existing_property_baseline
+        for actor_name, material_info in baseline.get("material", {}).items():
+            try:
+                self._scene.set_material_info(actor_name, material_info)
+                orca_log.info(f"restore existing actor material: {actor_name}")
+            except Exception as e:
+                orca_log.warning(f"restore material on existing actor '{actor_name}' failed: {e}")
+        for light_name, light_info in baseline.get("light", {}).items():
+            try:
+                self._scene.set_light_info(light_name, light_info)
+                orca_log.info(f"restore existing light info: {light_name}")
+            except Exception as e:
+                orca_log.warning(f"restore info on existing light '{light_name}' failed: {e}")
 
     def is_update_light(self):
         light_config = self._config.get("light", {})
@@ -200,6 +356,15 @@ class SceneManager:
         if self._random_count % self._light_random_cycle == 0:
             return True
         return False
+
+    def _delete_spawned_lights(self):
+        """删除上一轮随机生成的灯光 actor（灯光不进导出 XML，delete 即时生效）。"""
+        for light_name in self._spawned_light_names:
+            try:
+                self._scene.delete_actor(light_name)
+            except Exception as e:
+                orca_log.warning(f"delete light actor '{light_name}' failed: {e}")
+        self._spawned_light_names = []
 
     def spawn_lights(self):
         light_config = self._config.get("light", {})
@@ -215,25 +380,36 @@ class SceneManager:
         if not (is_random_position or is_random_rotation or intensity_range is not None or color_range is not None):
             return
 
+        self._delete_spawned_lights()
+
+        # 残留清场失败的兜底：同名灯光仍在则跳过，避免 EditServiceError 中断流程；
+        # 跳过的灯光不进 _spawned_light_names/_pending_light_infos，保持原位原属性，
+        # 保证退出复原语义（原属性基线仅覆盖 light.existing 配置项）
+        existing_actor_paths = set(self._scene.get_actors())
+
         light_random_nums = light_random.get("nums")
         light_random_bound_position = light_random.get("bound_position", [[0, 0], [0, 0], [0, 0]])
         bound_rotation = light_random.get("bound_rotation", [[0, 0], [0, 0], [0, 0]])
         if is_random_position or is_random_rotation:
             light_random_center = light_random.get("center")
-            bound_position = [[light_random_center[0] + light_random_bound_position[0][0], light_random_center[0] + light_random_bound_position[0][1]], 
-                              [light_random_center[1] + light_random_bound_position[1][0], light_random_center[1] + light_random_bound_position[1][1]], 
+            bound_position = [[light_random_center[0] + light_random_bound_position[0][0], light_random_center[0] + light_random_bound_position[0][1]],
+                              [light_random_center[1] + light_random_bound_position[1][0], light_random_center[1] + light_random_bound_position[1][1]],
                               [light_random_center[2] + light_random_bound_position[2][0], light_random_center[2] + light_random_bound_position[2][1]]]
-       
+
         self._pending_light_infos = {}
         light_index = choose_random_indices(len(light_names), light_random_nums)
         for i in light_index:
             light_name = light_names[i]
             light_spawnable_path = light_spawnable[i]
+            if f"/{light_name}" in existing_actor_paths:
+                orca_log.warning(f"light '{light_name}' already exists in scene, skip spawning")
+                continue
             if is_random_position or is_random_rotation:
                 transform = get_random_transform(bound_position, bound_rotation)
                 self.add_light(light_name, light_spawnable_path, transform[:3], transform[3:])
             else:
                 self.add_light(light_name, light_spawnable_path, [100000, 100000, 1], [0, 0, 0, 1])
+            self._spawned_light_names.append(light_name)
 
             if intensity_range is not None or color_range is not None:
                 intensity, color = get_random_light_info(
@@ -270,6 +446,28 @@ class SceneManager:
     def add_light(self, light_name: str, asset_path: str, position: np.ndarray, rotation: np.ndarray, scale: float = 1.0):
         actor = Actor(light_name, asset_path, position, rotation, scale)
         self._scene.add_actor(actor)
+
+    def restore_scene(self) -> None:
+        """回退到本管理器创建时的场景基线（删除本次运行加入的 actor/灯光）。
+
+        基线由 OrcaGymScene 在首个拓扑变更前自动捕获；restore 按当前场景树
+        做 diff 还原。注意：SimState 为 RUNNING 时会被本地门拦截
+        （SceneSimStateError），退出路径请改走 close(auto_restore=True)。
+        已有 actor/灯光的材质/灯光属性基线由本管理器拍取，随 restore 一并复原。
+        """
+        self._scene.restore_scene()
+        self.restore_existing_properties()
+
+    def close(self, auto_restore: bool = True) -> None:
+        """退出清理：恢复场景基线并关闭 mjc/edit 通道。
+
+        auto_restore=True（默认）时无视 RUNNING 门控强制恢复（尽力而为，
+        失败记日志不阻断通道清理），保证退出后引擎场景回到脚本运行前状态。
+        属性复原（材质/灯光）须在通道关闭前执行。
+        """
+        if auto_restore:
+            self.restore_existing_properties()
+        self._scene.close(auto_restore=auto_restore)
 
     def get_scene_data(self,scriptname: str,scenestage:str)-> dict:
         self._scene.get_rundata(scriptname,scenestage)

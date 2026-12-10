@@ -1,7 +1,10 @@
+import asyncio
 import enum
 import json
 import os
 import signal
+import socket
+import threading
 import time
 import types
 import numpy as np
@@ -17,6 +20,32 @@ from scene.scene_manager import SceneManager
 from dataStorage.abstract_data_storage import AbstractDataStorage
 from sensor.touch_sensor_visualizer import TouchSensorVisualizer
 orca_logger = OrcaLog.get_instance()
+
+# 成功 episode 的最短采集帧数（50Hz 下 2 秒）。
+# 低于此值视为误触发产生的截断单元（如 60 帧废数据），丢弃不落盘
+MIN_EPISODE_FRAMES = 100
+
+
+def _parse_grpc_host_port(addr: str):
+    """'localhost:50051' -> ('localhost', 50051)；解析失败回退默认。"""
+    addr = (addr or "localhost:50051").strip()
+    if "://" in addr:
+        addr = addr.split("://", 1)[1]
+    host, sep, port = addr.rpartition(":")
+    if not sep:
+        return "127.0.0.1", 50051
+    try:
+        return (host or "127.0.0.1"), int(port)
+    except ValueError:
+        return (host or "127.0.0.1"), 50051
+
+
+def _tcp_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 @runtime_checkable
@@ -110,6 +139,7 @@ class DataCollectionManager:
                 data_storage: AbstractDataStorage | None = None,
                 episode_callbacks: list[EpisodeLifecycleCallback] | None = None,
                 render_fps: int = 30,
+                min_episode_frames: int = MIN_EPISODE_FRAMES,
                 **kwargs):
         self._mjc_agent_prefix = mjc_agent_prefix
         self.device = device
@@ -141,6 +171,10 @@ class DataCollectionManager:
 
         # Episode 生命周期回调列表（可扩展，不修改核心流程）
         self._episode_callbacks: list[EpisodeLifecycleCallback] = list(episode_callbacks) if episode_callbacks else []
+
+        # 成功 episode 的最短采集帧数（50Hz 下 2 秒）；低于此值视为误触发
+        # 截断单元，丢弃不落盘。可按场景/帧率调整
+        self._min_episode_frames = min_episode_frames
 
         self.simulate_index = -1
         self.env.set_sync_render(True)
@@ -331,8 +365,57 @@ class DataCollectionManager:
         self._sigint_first_time = now
         orca_logger.info("Shutdown requested, finishing current operation... (press Ctrl+C again to force exit)")
 
+    def _start_orcagym_watchdog(self) -> None:
+        """启动 OrcaGym 存活看门狗：端口一消失就触发关闭，让整条链路自动收。
+
+        独立 daemon 线程每 1s 用 TCP 探测 OrcaGym 端口；一旦不可达即置
+        ``_shutdown_requested`` 并关闭 gRPC channel（解除主循环可能阻塞在
+        ``run_until_complete`` 上的调用），复用现有退出链清理 XPBD 等。
+        """
+        if getattr(self.env, "_skip_grpc_load", False):
+            return  # 离线短链模式无 OrcaGym gRPC，无需看门狗
+        addr = getattr(self.env, "orcagym_addr", None) or "localhost:50051"
+        host, port = _parse_grpc_host_port(addr)
+
+        def _watch() -> None:
+            while not self._shutdown_requested:
+                if not _tcp_reachable(host, port):
+                    orca_logger.info(f"[watchdog] OrcaGym {host}:{port} 断开，触发关闭")
+                    self._shutdown_requested = True
+                    self._unblock_grpc()
+                    break
+                time.sleep(1.0)
+
+        threading.Thread(target=_watch, name="orcagym-watchdog", daemon=True).start()
+        orca_logger.info(f"[watchdog] OrcaGym 存活看门狗已启动（{host}:{port}）")
+
+    def _unblock_grpc(self) -> None:
+        """关闭 gRPC channel，使可能阻塞在 gRPC 调用上的主循环立刻失败返回。"""
+        try:
+            env = self.env
+            channel = getattr(env, "channel", None)
+            loop = getattr(env, "loop", None)
+            if channel is None:
+                return
+            if loop is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(channel.close(), loop)
+                    return
+                except Exception:
+                    pass
+            # 兜底：直接关闭底层同步 channel（线程安全，立刻取消在途 RPC）
+            underlying = getattr(channel, "_channel", None)
+            if underlying is not None:
+                try:
+                    underlying.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            orca_logger.warning(f"[watchdog] 关闭 gRPC channel 失败: {exc}")
+
     def run(self, max_episodes: int | None = None):
         self._shutdown_requested = False
+        self._start_orcagym_watchdog()
         self.env.disable_actuator(self.disable_actuator_group)
         episode_count = 0
         if self.touch_sensor_names:
@@ -357,22 +440,34 @@ class DataCollectionManager:
                     break
                 if self.data_storage is not None:
                     if task_is_success:
-                        orca_logger.info("Task Success!")
-                        task_info = self.task.get_task_info()
-                        scene_info = self.scene_manager.get_scene_info()
-                        self.data_storage.save_data(
-                            env=self.env,
-                            task_info=task_info,
-                            scene_info=scene_info,
-                            task_description=self.task.get_task_description(),
-                        )
+                        # 最短帧数校验：过滤误触发截断单元（如 60 帧废数据）
+                        frame_count = self.data_storage.get_collected_frame_count()
+                        if frame_count < self._min_episode_frames:
+                            self.data_storage.clear_data()
+                            orca_logger.warning(
+                                f"Episode discarded: only {frame_count} frames "
+                                f"(< {self._min_episode_frames}), likely a truncated unit"
+                            )
+                        else:
+                            orca_logger.info("Task Success!")
+                            task_info = self.task.get_task_info()
+                            scene_info = self.scene_manager.get_scene_info()
+                            self.data_storage.save_data(
+                                env=self.env,
+                                task_info=task_info,
+                                scene_info=scene_info,
+                                task_description=self.task.get_task_description(),
+                            )
                     else:
                         self.data_storage.clear_data()
                         orca_logger.info("Task Failed!")
 
         except Exception as e:
-            orca_logger.error(f"Run error: {e}")
-            raise
+            if self._shutdown_requested:
+                orca_logger.info(f"Run ended by watchdog（OrcaGym 断开）: {e}")
+            else:
+                orca_logger.error(f"Run error: {e}")
+                raise
         finally:
             signal.signal(signal.SIGINT, self._original_sigint)
             orca_logger.info("Cleanup start")
@@ -452,6 +547,10 @@ class DataCollectionManager:
             self._notify_callbacks("on_step_begin")
 
             action = self.run_controllers()
+            # 命令快照必须在 run_controllers 之后采集：此刻控制器镜像正是
+            # 产生本步 action 的命令，与随后 env.step 产出的观测同帧配对。
+            # 采集点固定在此处即契约——重构时不得移到 device.update 之前
+            command_targets = self._collect_command_targets()
             should_step = self._query_physics_step_allowed()
             if should_step:
                 obs, reward, terminated, truncated, info = self.env.step(action)
@@ -466,7 +565,7 @@ class DataCollectionManager:
             # 请求 IDR 关键帧，使该帧作为视频段起点（配合 save_streaming 的
             # 前向截断，保证 MP4 第一帧为关键帧，避免开头花屏）
             should_end, task_is_success, data_recording_started = self._handle_task_status(
-                obs, data_recording_started, terminated, truncated
+                obs, command_targets, data_recording_started, terminated, truncated
             )
 
             request_idr = self._consume_idr_request()
@@ -545,8 +644,30 @@ class DataCollectionManager:
             return True
         return False
 
+    def _collect_command_targets(self) -> dict[str, np.ndarray] | None:
+        """聚合各控制器的命令目标快照（run_controllers 之后调用）。
+
+        同 key 多控制器按注册序堆叠（如左/右臂 → (2, 3)），与数据集
+        /action/end/target_* 的布局约定一致；无任何控制器提供时返回 None。
+        """
+        merged: dict[str, list[np.ndarray]] = {}
+        for controller in self.controllers:
+            snapshot = controller.get_command_snapshot()
+            if snapshot is None:
+                continue
+            for key, value in snapshot.items():
+                merged.setdefault(key, []).append(np.asarray(value))
+        if not merged:
+            return None
+        return {key: np.stack(values) for key, values in merged.items()}
+
     def _handle_task_status(
-        self, obs: dict, data_recording_started: bool, terminated: bool, truncated: bool
+        self,
+        obs: dict,
+        command_targets: dict[str, np.ndarray] | None,
+        data_recording_started: bool,
+        terminated: bool,
+        truncated: bool,
     ) -> tuple[bool, bool, bool]:
         """处理任务状态，返回（是否结束, 任务是否成功, 数据记录是否已开始）。
 
@@ -563,12 +684,22 @@ class DataCollectionManager:
             return should_end, task_is_success, data_recording_started
 
         if task_status == TaskStatus.RUNNING:
-            data_recording_started = self._handle_task_running(obs, data_recording_started)
+            data_recording_started = self._handle_task_running(
+                obs, command_targets, data_recording_started
+            )
 
         return False, False, data_recording_started
 
-    def _handle_task_running(self, obs: dict, data_recording_started: bool) -> bool:
+    def _handle_task_running(
+        self, obs: dict, command_targets: dict[str, np.ndarray] | None, data_recording_started: bool
+    ) -> bool:
         """处理任务运行状态：首次进入时启动记录，持续采集数据。
+
+        Args:
+            obs: 当前步观测（env.step 内采样的纯 env 状态）
+            command_targets: 管理器在 run_controllers 后采集的命令目标快照，
+                与 obs 同帧配对落盘（/action/end/target_*）
+            data_recording_started: 是否已开始记录
 
         Returns:
             更新后的 data_recording_started 标志
@@ -587,7 +718,8 @@ class DataCollectionManager:
 
         if self.data_storage is not None:
             self.data_storage.collection_data(
-                obs, self.env, simulate_index=self.simulate_index
+                obs, self.env, simulate_index=self.simulate_index,
+                command_targets=command_targets,
             )
 
         return data_recording_started
