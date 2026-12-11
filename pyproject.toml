@@ -9,9 +9,16 @@ description = "OrcaManipulation - Manipulation tasks for OrcaGym"
 requires-python = ">=3.10"
 dependencies = ["orca-gym==26.11.1", "typing-extensions"]
 
+[project.optional-dependencies]
+ui = ["PySide6>=6.9"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["envs*", "examples*", "scene*", "conf*", "controllers*", "dataCollectionManager*", "dataStorage*", "devices*", "task*"]
+include = ["envs*", "examples*", "scene*", "conf*", "controllers*", "dataCollectionManager*", "dataStorage*", "devices*", "task*", "collection*", "collection_ui*"]
+
+[tool.setuptools.package-data]
+# 采集界面运行时读取的机器人定义，非可编辑安装时也要随包分发
+"conf" = ["robots/*.yaml"]
 
 [tool.ruff]
 line-length = 120

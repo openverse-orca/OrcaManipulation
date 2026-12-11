@@ -230,6 +230,17 @@ class DataCollectionManager:
         """
         return self._shutdown_requested
 
+    def request_shutdown(self) -> None:
+        """请求优雅关闭：主循环在当前操作结束后退出。
+
+        等价于终端里按一次 Ctrl+C。幂等，可从非主线程调用；不中断正在进行的 gRPC 调用。
+        """
+        now = time.monotonic()
+        if not self._shutdown_requested:
+            self._sigint_first_time = now
+            orca_logger.info("Shutdown requested, finishing current operation... (press Ctrl+C again to force exit)")
+        self._shutdown_requested = True
+
     def add_touch_sensor(self, touch_sensor_list: list[str]):
         # 存储传感器对象列表（env.sensor 返回的是传感器对象，而非名称）
         self.touch_sensor_names = [self.env.sensor(name) for name in touch_sensor_list]
@@ -361,9 +372,7 @@ class DataCollectionManager:
             # 信号只设标志无法中断，直接强制退出。
             orca_logger.warning("Force exit (second Ctrl+C within 3s).")
             os._exit(1)
-        self._shutdown_requested = True
-        self._sigint_first_time = now
-        orca_logger.info("Shutdown requested, finishing current operation... (press Ctrl+C again to force exit)")
+        self.request_shutdown()
 
     def _start_orcagym_watchdog(self) -> None:
         """启动 OrcaGym 存活看门狗：端口一消失就触发关闭，让整条链路自动收。

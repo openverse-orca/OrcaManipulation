@@ -205,7 +205,9 @@ class LeRobotDatasetWriter:
         _validate_dataset_root(root)
         image_keys = _collect_image_keys(cameras_conf)
 
-        if resume and Path(root).exists():
+        # 只有目录里已有数据集元数据才算恢复；目录存在但为空（或不是数据集）时按新建处理，
+        # 否则 LeRobotDataset.resume 读不到元数据会去 Hub 查找仓库并报 RepositoryNotFound
+        if resume and (Path(root) / "meta" / "info.json").is_file():
             # lerobot>=0.6：resume 工厂方法自动创建 writer + 启动 image writer，
             # 无需手动 start_image_writer / create_episode_buffer（旧版 0.3 的写法）。
             dataset = LeRobotDataset.resume(
@@ -220,7 +222,8 @@ class LeRobotDatasetWriter:
                 f"{dataset.num_frames} 帧 (root={root})"
             )
         else:
-            if Path(root).exists() and not resume:
+            # 新建数据集要求目录不存在
+            if Path(root).exists():
                 shutil.rmtree(root)
 
             first_cam_props = next(iter(cameras_conf.values()))
