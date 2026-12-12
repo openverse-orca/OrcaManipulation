@@ -2,7 +2,7 @@
 
 不转码：从仿真程序的本机 WebSocket 取出每一帧（12 字节帧头 + Annex-B H.264），去掉帧头后
 直接封装进 RTSP。推流指令来自平台心跳（``HeartbeatResult.streams``，见 ``device_api``）：
-心跳列出哪些相机就推哪些相机，指令消失即停止推流。
+心跳列出哪些相机就推哪些相机，列表为空即停止全部推流。
 
 ``StreamRelay`` 只含控制逻辑，取帧与输出都通过工厂注入，因此不依赖网络即可测试；
 ``WebSocketFrameSourceFactory`` 和 ``AvOutputFactory`` 分别是 ``websockets`` 与 PyAV 的薄封装。
@@ -158,6 +158,7 @@ class _CameraJob:
         self.reconnects = 0
         self.source: object | None = None
         self.reported = 0.0
+        self.published_since: float | None = None     # 本轮进入推流中的时刻（monotonic）；不在推流中时为 None
 
     def wanted(self) -> bool:
         return not self.stop_event.is_set()
@@ -196,15 +197,14 @@ class StreamRelay:
         self._jobs: dict[str, _CameraJob] = {}
         self._stopped = False
 
-    def apply(self, streams) -> None:
+    def apply(self, streams: tuple[StreamCamera, ...]) -> None:
         """按一次心跳更新推流列表（幂等）：新列出的相机开始推流，不再列出的相机停止推流。
 
         推流地址或令牌发生变化时，该相机按新的目标重新开始推流。
         """
         wanted: dict[str, StreamCamera] = {}
-        for session in streams or ():
-            for camera in session.cameras:
-                wanted.setdefault(camera.camera_name, camera)
+        for camera in streams:
+            wanted.setdefault(camera.camera_name, camera)
         dropped: list[_CameraJob] = []
         with self._lock:
             if self._stopped:
@@ -241,12 +241,20 @@ class StreamRelay:
                 job.thread.join(max(0.0, deadline - time.monotonic()))
 
     def status(self) -> dict[str, dict]:
-        """各相机的推流状态快照：``{相机名: {"state", "frames", "message", "reconnects"}}``，不含令牌。"""
+        """各相机的推流状态快照：``{相机名: {"state", "frames", "elapsed", "message", "reconnects"}}``，不含令牌。
+
+        ``elapsed`` 为本轮连续推流的时长（秒），不在推流中时为 0。
+        """
         with self._lock:
             return {
-                name: {"state": job.state, "frames": job.frames, "message": job.message, "reconnects": job.reconnects}
+                name: {"state": job.state, "frames": job.frames, "elapsed": self._elapsed(job),
+                       "message": job.message, "reconnects": job.reconnects}
                 for name, job in self._jobs.items()
             }
+
+    @staticmethod
+    def _elapsed(job: _CameraJob) -> float:
+        return 0.0 if job.published_since is None else time.monotonic() - job.published_since
 
     def _start(self, camera: StreamCamera) -> None:
         job = _CameraJob(camera, self._loop)
@@ -263,6 +271,11 @@ class StreamRelay:
         """更新状态并发出事件；调用方须持有锁。"""
         job.state = state
         job.message = message
+        if state == STREAM_PUBLISHING:
+            if job.published_since is None:       # 状态保持不变时的上报不重置计时
+                job.published_since = time.monotonic()
+        else:
+            job.published_since = None
         self._emit(job)
 
     def _transition(self, job: _CameraJob, state: str, message: str = "") -> None:
@@ -282,6 +295,7 @@ class StreamRelay:
                         "state": job.state,
                         "message": job.message,
                         "frames": job.frames,
+                        "elapsed": self._elapsed(job),
                     },
                 )
             )
@@ -335,6 +349,8 @@ class StreamRelay:
             report = job.state != STREAM_PUBLISHING or now - job.reported >= self._report_interval
             if report:
                 job.reported = now
+                if job.state == STREAM_PUBLISHING:
+                    self._emit(job)         # 推流进行中：周期上报已推时长
         if report:
             self._transition(job, STREAM_PUBLISHING)
 

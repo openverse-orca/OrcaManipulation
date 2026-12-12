@@ -1,9 +1,12 @@
 """运行页：监控采集子进程（阶段、集数、日志、停止）。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+import time
+
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 
+from collection.config import CollectionConfig
 from collection.progress import (
     PHASE_FINALIZING,
     PHASE_INIT,
@@ -35,6 +38,18 @@ HEARTBEAT_TEXT = {"online": "采集进程与平台保持连接", "offline": "采
                   "invalid": "设备凭证无效"}
 STREAM_TEXT = {"connecting": "连接中", STREAM_PUBLISHING: "推流中", STREAM_RECONNECTING: "重连中",
                "stopped": "已停止", STREAM_FAILED: "推流失败"}
+
+
+def format_duration(seconds: int) -> str:
+    """把时长写成便于阅读的形式：``45 秒``、``3 分 05 秒``、``2 小时 3 分``。"""
+    seconds = max(0, seconds)
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {seconds:02d} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分"
 
 
 class RunPage(QWidget):
@@ -115,8 +130,12 @@ class RunPage(QWidget):
         self._batches_done = 0
         self._batches_failed = 0
         self._seen_batches: set[str] = set()
-        self._streams: dict[str, tuple[str, int, str]] = {}      # 相机名 → (状态, 已推帧数, 说明)
+        self._streams: dict[str, dict[str, object]] = {}      # 相机名 → {"state", "elapsed", "message", "received"}
         self._has_platform = False
+        # 推流进行中时每秒刷新一次已推时长（推流事件本身约每 5 秒才上报一次）
+        self._stream_tick = QTimer(self)
+        self._stream_tick.setInterval(1000)
+        self._stream_tick.timeout.connect(self._render_streams)
         self._progress.setTextVisible(False)
         self._output = QLabel("")
         self._output.setObjectName("Mono")
@@ -161,10 +180,11 @@ class RunPage(QWidget):
         return QWidget()
 
     # ---------- 运行控制 ----------
-    def start(self, config_path: str, config_name: str = "", supports_resume: bool = True,
+    def start(self, config: str | CollectionConfig, config_name: str = "", supports_resume: bool = True,
               has_platform: bool = False) -> None:
         """启动采集。不支持续采的格式（RLDS）在停止前后会提示数据完整性注意事项。
 
+        ``config`` 为本地配置文件路径，或只存在于内存中的配置对象（平台工单，不落盘）。
         ``has_platform`` 为 True 表示配置绑定了平台工单，运行页同时显示上传状态。
         """
         if self._running:
@@ -174,12 +194,13 @@ class RunPage(QWidget):
         self._batches = self._batches_done = self._batches_failed = 0
         self._seen_batches.clear()
         self._streams.clear()
+        self._stream_tick.stop()
         self._stream_state.setText("")
         self._platform_state.setText("等待批次产生" if has_platform else "")
         for tile in (self._tile_uploaded, self._tile_upload_failed, self._tile_upload_waiting):
             tile.set_value("0")
         self._upload_panel.setVisible(has_platform)
-        self._config_name.setText(config_name or config_path)
+        self._config_name.setText(config_name or (config.name if isinstance(config, CollectionConfig) else config))
         self._stop_hint.setText("")
         self._stop_hint.setVisible(False)
         self._failed = 0
@@ -198,7 +219,7 @@ class RunPage(QWidget):
         stop.setEnabled(True)
         stop.setText("停止采集")
         self._buttons.button("back").setEnabled(False)
-        self._process.start(config_path)
+        self._process.start(config)
 
     def stop(self) -> None:
         """第一次点击发送优雅停止；再次点击强制结束。"""
@@ -252,18 +273,34 @@ class RunPage(QWidget):
 
     # ---------- 相机实时预览推流 ----------
     def _on_stream(self, data: dict) -> None:
-        """每路相机一行状态：推流中显示已推帧数，重连或失败时附上原因（不含推流令牌）。"""
-        self._streams[str(data.get("camera", ""))] = (
-            str(data.get("state", "")), int(data.get("frames", 0)), str(data.get("message", "")))
+        """记下每路相机的推流状态：推流中显示已推时长，重连或失败时附上原因（不含推流令牌）。"""
+        self._streams[str(data.get("camera", ""))] = {
+            "state": str(data.get("state", "")),
+            "elapsed": float(data.get("elapsed", 0) or 0),
+            "message": str(data.get("message", "")),
+            "received": time.monotonic(),
+        }
+        self._render_streams()
+
+    def _render_streams(self) -> None:
+        """刷新推流状态一行；``elapsed`` 是事件上报时的时长，之后按本地经过的时间继续累加。"""
+        now = time.monotonic()
         parts = []
-        for camera, (state, frames, message) in self._streams.items():
+        for camera, stream in self._streams.items():
+            state = str(stream["state"])
             text = f"{camera} {STREAM_TEXT.get(state, state)}"
             if state == STREAM_PUBLISHING:
-                text += f"（{frames} 帧）"
-            elif state in (STREAM_RECONNECTING, STREAM_FAILED) and message:
-                text += f"：{message}"
+                seconds = int(float(stream["elapsed"]) + (now - float(stream["received"])))
+                text += f"（已推流 {format_duration(seconds)}）"
+            elif state in (STREAM_RECONNECTING, STREAM_FAILED) and stream["message"]:
+                text += f"：{stream['message']}"
             parts.append(text)
         self._stream_state.setText("实时预览推流：" + "；".join(parts))
+        publishing = any(str(stream["state"]) == STREAM_PUBLISHING for stream in self._streams.values())
+        if publishing and not self._stream_tick.isActive():
+            self._stream_tick.start()
+        elif not publishing and self._stream_tick.isActive():
+            self._stream_tick.stop()
 
     # ---------- 平台上传 ----------
     def _on_upload(self, event: str, data: dict) -> None:

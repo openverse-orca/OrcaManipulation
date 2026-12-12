@@ -67,6 +67,7 @@ class PlatformConfig:
     task_id: int                      # 平台工单的采集任务 ID
     format: str                       # 服务端数据格式名，见 ``SERVER_FORMATS``
     batch_size: int = DEFAULT_BATCH_SIZE   # 每批包含的集数
+    credential_id: str = ""                # 采集端保存的设备凭证 id，运行时按它读取服务器地址与凭证
 
 
 @dataclass
@@ -136,18 +137,29 @@ class CollectionConfig:
             raise ConfigError(f"配置字段无法解析: {e}") from e
 
 
+def dump_config(config: CollectionConfig) -> str:
+    """把配置导出为 YAML 文本（不写入文件）。"""
+    return yaml.safe_dump(config.to_dict(), allow_unicode=True, sort_keys=False)
+
+
+def parse_config(text: str) -> CollectionConfig:
+    """从 YAML 文本解析配置，用于不落盘、只在内存中传递的配置。"""
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"配置无法解析: {e}") from e
+    if not isinstance(data, dict):
+        raise ConfigError("配置顶层应为映射")
+    return CollectionConfig.from_dict(data)
+
+
 def load_config(path: str) -> CollectionConfig:
     if not os.path.isfile(path):
         raise ConfigError(f"配置文件不存在: {path}")
     with open(path, "r", encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f) or {}
-        except yaml.YAMLError as e:
-            raise ConfigError(f"配置文件无法解析: {e}") from e
-    if not isinstance(data, dict):
-        raise ConfigError("配置文件顶层应为映射")
+        text = f.read()
     try:
-        return CollectionConfig.from_dict(data)
+        return parse_config(text)
     except ConfigError as e:
         raise ConfigError(f"{path}: {e}") from e
 
@@ -163,7 +175,7 @@ def save_config(config: CollectionConfig, path: str) -> None:
     fd, tmp_path = tempfile.mkstemp(prefix=".collection-", suffix=".yaml.tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            yaml.safe_dump(config.to_dict(), f, allow_unicode=True, sort_keys=False)
+            f.write(dump_config(config))
         os.replace(tmp_path, path)
     except BaseException:
         if os.path.exists(tmp_path):
@@ -217,6 +229,9 @@ def _validate_fields(config, robots, modes, formats, scenes) -> list[ValidationE
 
     if not isinstance(config.storage.output_dir, str) or not config.storage.output_dir:
         errors.append(ValidationError("storage.output_dir", "请选择输出目录"))
+    elif config.platform is not None and not os.path.isabs(os.path.expanduser(config.storage.output_dir)):
+        # 平台工单的运行参数里输出根目录可以留空：相对路径会把数据写进采集进程的工作目录
+        errors.append(ValidationError("storage.output_dir", "输出目录请填写完整路径，例如 /data/collect 或 D:\\data\\collect"))
 
     target = config.episodes.target_success
     if not _is_count(target):
@@ -244,6 +259,8 @@ def _validate_fields(config, robots, modes, formats, scenes) -> list[ValidationE
             errors.append(ValidationError(
                 "platform.format",
                 f"存储格式 {config.storage.format} 对应的服务端格式应为 {expected}，实际为 {platform.format}"))
+        if not platform.credential_id:
+            errors.append(ValidationError("platform.credential_id", "未指定设备凭证"))
     return errors
 
 

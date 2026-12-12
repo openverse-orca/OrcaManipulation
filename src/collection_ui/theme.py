@@ -1,6 +1,11 @@
 """设计 token 与全局样式表。所有颜色、字号、间距只在本文定义。"""
 from __future__ import annotations
 
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QStandardPaths
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
+
 COLORS = {
     "bg": "#15181D",
     "sidebar": "#1C2027",
@@ -63,9 +68,10 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{ border
 QLineEdit:disabled {{ color: {faint}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox QAbstractItemView {{ background: {surface}; selection-background-color: {hover}; }}
-QSpinBox::up-button, QSpinBox::down-button {{ width: 20px; border: none; background: {surface}; }}
-QSpinBox::up-button {{ border-top-right-radius: 4px; }}
-QSpinBox::down-button {{ border-bottom-right-radius: 4px; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 24px; border: none; background: {surface}; }}
+QSpinBox::up-button {{ border-top-right-radius: 4px; image: url({arrow_up}); }}
+QSpinBox::down-button {{ border-bottom-right-radius: 4px; image: url({arrow_down}); }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {hover}; }}
 
 /* ---------- 卡片 ---------- */
 QFrame#Card {{ background: {surface}; border: 1px solid {border}; border-radius: 8px; }}
@@ -106,12 +112,42 @@ QScrollBar:vertical {{ background: transparent; width: 10px; }}
 QScrollBar::handle:vertical {{ background: {border}; border-radius: 5px; min-height: 24px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QDialog {{ background: {bg}; }}
+/* 页面内的滚动区域（#DetailScroll）：滚动区域、视口和内容都不画自己的底色，透出页面背景 */
+#DetailScroll, #DetailScrollViewport, #DetailContent {{ background: transparent; border: none; }}
 QCheckBox::indicator, QTreeWidget::indicator {{ width: 16px; height: 16px; border: 1px solid {border};
     border-radius: 3px; background: {bg}; }}
 QCheckBox::indicator:checked, QTreeWidget::indicator:checked {{ background: {primary}; border-color: {primary}; }}
 QCheckBox::indicator:unchecked:hover, QTreeWidget::indicator:unchecked:hover {{ border-color: {primary}; }}
-""".format(mono=MONO_FAMILY, **COLORS)
+"""
+
+
+def _arrow_images() -> tuple[str, str]:
+    """上下箭头图片的路径，样式表用它们画出数值输入框右侧的调整箭头。
+
+    样式表里的箭头只能引用图片文件，因此这里现场绘制两枚，存到当前用户的缓存目录中重复使用。
+    """
+    cache = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation))
+    cache.mkdir(parents=True, exist_ok=True)
+    paths = [cache / f"spinbox-{name}.png" for name in ("up", "down")]
+    if not all(path.is_file() for path in paths):
+        for path, up in zip(paths, (True, False)):
+            pixmap = QPixmap(24, 24)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            near, far = (14, 8) if up else (8, 14)
+            chevron = QPainterPath()
+            chevron.moveTo(7, near)
+            chevron.lineTo(12, far)
+            chevron.lineTo(17, near)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(COLORS["text"]))
+            painter.drawPath(chevron)
+            painter.end()
+            pixmap.save(str(path), "PNG")
+    return tuple(path.as_posix() for path in paths)
 
 
 def apply_theme(app) -> None:
-    app.setStyleSheet(QSS)
+    arrow_up, arrow_down = _arrow_images()
+    app.setStyleSheet(QSS.format(mono=MONO_FAMILY, arrow_up=arrow_up, arrow_down=arrow_down, **COLORS))

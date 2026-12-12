@@ -6,6 +6,7 @@ import sys
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
 
+from collection.config import CollectionConfig, dump_config
 from collection.progress import ProgressEvent
 from collection.registry import PROJECT_SRC_DIR
 
@@ -28,8 +29,11 @@ class CollectionProcess(QObject):
         self._buffer = b""
         self._stop_sent = False
 
-    def start(self, config_path: str, python: str = "") -> None:
-        """启动采集子进程；``python`` 缺省为当前解释器。"""
+    def start(self, config: str | CollectionConfig, python: str = "") -> None:
+        """启动采集子进程；``python`` 缺省为当前解释器。
+
+        ``config`` 为本地配置文件路径，或只存在于内存中的配置对象（平台工单，不落盘）。
+        """
         environment = QProcessEnvironment.systemEnvironment()
         python_path = environment.value("PYTHONPATH", "")
         parts = [PROJECT_SRC_DIR] + ([python_path] if python_path else [])
@@ -38,7 +42,9 @@ class CollectionProcess(QObject):
         self._buffer = b""
         self._stop_sent = False
         self._process.setWorkingDirectory(PROJECT_SRC_DIR)
-        self._process.start(python or sys.executable, ["-m", "collection.worker", "--config", config_path])
+        option = ("--config-yaml", dump_config(config)) if isinstance(config, CollectionConfig) \
+            else ("--config", config)
+        self._process.start(python or sys.executable, ["-m", "collection.worker", *option])
 
     def stop(self) -> None:
         """请求优雅停止；再次调用则强制结束。"""

@@ -21,3 +21,5 @@ src/examples/dataCollection/Robot_water.md
 
 # Local collection configs created by the data collection UI
 config/collection/*.yaml
+# Device credentials and per-device settings created by the data collection UI
+config/collection/*.json

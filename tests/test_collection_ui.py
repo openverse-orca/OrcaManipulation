@@ -352,8 +352,17 @@ class TestRunPage:
         assert "采集异常结束" in banner_text(run_page) and "配置文件不存在" in banner_text(run_page)
         assert run_page.findChild(QPushButton, "back").isEnabled()
 
-
-class TestPrecheckDialog:
+    def test_in_memory_config_reaches_the_child_process(self, run_page, tmp_path, monkeypatch):
+        """平台工单的配置不落盘：采集子进程通过命令行收到配置并完成校验。"""
+        config = CollectionConfig(name="wo_7_demo", signals=SignalSelection(), storage=StorageConfig(output_dir=""))
+        written = []
+        monkeypatch.setattr(config_store, "save", lambda c: written.append(c.name))
+        run_page.start(config, has_platform=True)
+        assert run_page._config_name.text() == "wo_7_demo"
+        wait_until(lambda: not run_page.is_running())
+        assert written == [] and not list(tmp_path.glob("*.yaml"))
+        assert "storage.output_dir" in banner_text(run_page)            # 子进程按这份配置做了校验
+        assert "配置文件不存在" not in banner_text(run_page)
     """检查线程仍在运行时取消 / 关闭对话框：对话框被销毁时线程必须已经结束，或已移出对话框。"""
 
     @pytest.mark.parametrize("how", ["cancel", "close"])

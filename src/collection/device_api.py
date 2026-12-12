@@ -114,38 +114,30 @@ class StreamCamera:
 
 
 @dataclass(frozen=True)
-class StreamSession:
-    """服务端要求本设备推流的一个会话及其相机列表。"""
-    session_id: str
-    cameras: tuple[StreamCamera, ...] = field(default_factory=tuple)
-
-
-@dataclass(frozen=True)
 class HeartbeatResult:
     server_time: str = ""
     collect_task_ids: tuple[int, ...] = field(default_factory=tuple)
-    streams: tuple[StreamSession, ...] = field(default_factory=tuple)     # 缺省表示心跳未下发推流指令
+    streams: tuple[StreamCamera, ...] | None = None       # None 表示心跳未下发推流指令，保持当前推流不变
+    device_name: str = ""                                  # 设备在平台上的名称；旧版服务端不返回时为空串
 
 
-def parse_stream_sessions(value) -> tuple[StreamSession, ...]:
-    """解析心跳中的 ``streams`` 字段；字段缺失或为 ``None`` 时返回空元组，格式不合法的条目跳过。"""
-    sessions: list[StreamSession] = []
-    for item in value or []:
+def parse_stream_cameras(value) -> tuple[StreamCamera, ...] | None:
+    """解析心跳中的 ``streams`` 字段（一路相机一个条目的平铺列表），格式不合法的条目跳过。
+
+    字段缺失、为 ``None`` 或不是列表时返回 ``None``（心跳未下发推流指令）；空列表返回空元组。
+    """
+    if not isinstance(value, list):
+        return None
+    cameras: list[StreamCamera] = []
+    for item in value:
         if not isinstance(item, dict):
             continue
-        cameras: list[StreamCamera] = []
-        for camera in item.get("cameras") or []:
-            if not isinstance(camera, dict):
-                continue
-            name = _as_str(camera.get("cameraName"))
-            url = _as_str(camera.get("publishUrl"))
-            token = _as_str(camera.get("publishToken"))
-            if name and url and token:      # 缺地址或令牌的相机无法推流，不登记
-                cameras.append(StreamCamera(name, url, token))
-        session_id = _as_str(item.get("sessionId"))
-        if session_id and cameras:
-            sessions.append(StreamSession(session_id, tuple(cameras)))
-    return tuple(sessions)
+        name = _as_str(item.get("cameraName"))
+        url = _as_str(item.get("publishUrl"))
+        token = _as_str(item.get("publishToken"))
+        if name and url and token:      # 缺地址或令牌的相机无法推流，不登记
+            cameras.append(StreamCamera(name, url, token))
+    return tuple(cameras)
 
 
 @dataclass(frozen=True)
@@ -242,7 +234,7 @@ class DeviceApiClient:
             return HeartbeatResult()
         ids = [i for i in data.get("collectTaskIds") or [] if isinstance(i, int) and not isinstance(i, bool)]
         return HeartbeatResult(_as_str(data.get("serverTime")), tuple(ids),
-                               parse_stream_sessions(data.get("streams")))
+                               parse_stream_cameras(data.get("streams")), _as_str(data.get("deviceName")))
 
     def list_work_orders(self) -> list[WorkOrderSummary]:
         data = self._call("GET", "/api/v1/device/collect-tasks")

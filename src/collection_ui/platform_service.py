@@ -13,7 +13,7 @@ import time
 from PySide6.QtCore import QObject, Signal
 
 from collection.device_api import DeviceApiClient, DeviceApiError, RequestsTransport
-from collection.platform_settings import PlatformSettingsError, load_settings
+from collection.platform_settings import PlatformSettingsError, load_credentials, load_settings
 
 HEARTBEAT_INTERVAL = 30.0
 
@@ -30,15 +30,25 @@ STATE_TEXT = {
 _BEAT = ("beat", None)
 
 
-def default_client() -> DeviceApiClient | None:
-    """根据本地平台设置创建客户端；未填写服务器地址或设备凭证时返回 None。"""
+def default_client(credential_id: str = "") -> DeviceApiClient | None:
+    """根据本地平台设置和设备凭证创建客户端；未填写服务器地址或没有任何设备凭证时返回 None。
+
+    ``credential_id`` 为空或对应的凭证已不存在时使用第一份设备凭证。
+    """
     try:
         settings = load_settings()
+        credentials = load_credentials()
     except PlatformSettingsError:
         return None
-    if not settings.base_url or not settings.credential:
+    credential = next((item for item in credentials if item.id == credential_id), None)
+    if credential is None and credentials:
+        credential = credentials[0]
+    if not settings.base_url or credential is None:
         return None
-    return DeviceApiClient(settings.credential, RequestsTransport(settings.base_url))
+    try:
+        return DeviceApiClient(credential.credential, RequestsTransport(settings.base_url))
+    except ValueError:                           # 凭证为空等无效取值：按未配置处理
+        return None
 
 
 class PlatformService(QObject):
@@ -48,6 +58,7 @@ class PlatformService(QObject):
     work_orders_changed = Signal(object)      # list[WorkOrderSummary]
     order_loaded = Signal(object)             # WorkOrder
     order_failed = Signal(int, str)           # 工单 ID, 失败原因
+    device_name_changed = Signal(str)         # 当前设备凭证对应的设备在平台上的名称（服务端下发时才有）
 
     def __init__(self, client_factory=None, interval: float = HEARTBEAT_INTERVAL, parent=None):
         super().__init__(parent)
@@ -58,6 +69,7 @@ class PlatformService(QObject):
         self._state = STATE_UNCONFIGURED
         self._note = ""
         self._orders: list = []
+        self._device_name = ""
         self._start_error: DeviceApiError | None = None
         self._jobs: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
@@ -65,14 +77,20 @@ class PlatformService(QObject):
         self._paused = threading.Event()
 
     # ---------- 生命周期 ----------
-    def start(self) -> None:
-        """读取平台设置并启动心跳线程；之后调用用于在设置变更后重新加载。"""
+    def start(self, client_factory=None) -> None:
+        """读取平台设置并启动心跳线程；之后调用用于在设置变更后重新加载。
+
+        ``client_factory`` 给出时替换客户端的创建方式，用于切换心跳所用的设备凭证。
+        """
+        if client_factory is not None:
+            self._factory = client_factory
         try:
             client, error = self._factory(), None
         except DeviceApiError as e:
             client, error = None, e
         with self._lock:
             self._client = client
+            self._device_name = ""                 # 新客户端对应的设备名称要等它自己的心跳下发
             self._start_error = error
             if client is None:
                 self._orders = []
@@ -125,10 +143,17 @@ class PlatformService(QObject):
     def _run(self) -> None:
         next_beat = 0.0
         while not self._stop.is_set():
-            try:
-                job = self._jobs.get(timeout=max(0.0, next_beat - time.monotonic()))
-            except queue.Empty:
-                job = None
+            if self._paused.is_set():
+                # 暂停期间不设超时地等待，直到恢复、停止或新任务到来；否则下面的等待会退化成空转
+                try:
+                    job = self._jobs.get()
+                except queue.Empty:
+                    job = None
+            else:
+                try:
+                    job = self._jobs.get(timeout=max(0.0, next_beat - time.monotonic()))
+                except queue.Empty:
+                    job = None
             if job is not None:
                 if job[0] == "order":
                     self._load_order(job[1])
@@ -147,10 +172,15 @@ class PlatformService(QObject):
                 self._report_error(self._start_error)   # 创建客户端失败：保持离线，线程继续
             return
         try:
-            client.heartbeat()
+            result = client.heartbeat()
         except DeviceApiError as e:
             self._report_error(e)
             return
+        if client is not self._client_snapshot():
+            return                                 # 请求期间客户端已被替换：结果属于上一份设备凭证
+        if result.device_name and result.device_name != self._device_name:
+            self._device_name = result.device_name
+            self._emit(self.device_name_changed, result.device_name)
         self._set_state(STATE_ONLINE, "")
         # 每次心跳都重新拉取：已完成的集数随上传与校验变化，而工单 ID 集合通常不变，
         # 只按 ``collectTaskIds`` 是否变化来判断会让列表一直停在旧数字

@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable
 
-from collection.device_api import DeviceApiClient, DeviceApiError, StreamSession, UploadFile
+from collection.device_api import DeviceApiClient, DeviceApiError, StreamCamera, UploadFile
 from collection.progress import (
     EVENT_UPLOAD_DONE,
     EVENT_UPLOAD_FAILED,
@@ -111,14 +111,15 @@ class BatchUploader:
         sink: 进度事件接收函数。
         heartbeat_interval: 心跳间隔（秒）；小于等于 0 时不发送心跳。
         sleep: 重试等待函数，测试中替换以免真实等待。
-        on_heartbeat: 每次成功收到心跳响应后以其中的推流指令调用（在心跳线程中），例如据此调整推流；
+        on_heartbeat: 每次成功收到心跳响应后以其中的推流指令（当前应推流的相机）调用（在心跳线程中），
+            例如据此调整推流；心跳未下发推流指令（``streams`` 缺失或为 ``None``）时不调用。
             调用失败只记录日志，不影响心跳状态。
     """
 
     def __init__(self, client: DeviceApiClient, task_id: int, fmt: str,
                  sink: Callable[[ProgressEvent], None], *,
                  heartbeat_interval: float = WORKER_HEARTBEAT_INTERVAL, sleep=time.sleep,
-                 on_heartbeat: Callable[[tuple[StreamSession, ...]], None] | None = None):
+                 on_heartbeat: Callable[[tuple[StreamCamera, ...]], None] | None = None):
         self._client = client
         self._task_id = task_id
         self._format = fmt
@@ -196,7 +197,7 @@ class BatchUploader:
                 with self._lock:
                     self._fatal = True
         else:
-            if self._on_heartbeat is not None:
+            if self._on_heartbeat is not None and result.streams is not None:
                 try:
                     self._on_heartbeat(result.streams)
                 except Exception as e:      # 处理心跳响应出错不能影响心跳本身

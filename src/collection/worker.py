@@ -3,6 +3,7 @@
 用法::
 
     python -m collection.worker --config <path.yaml>
+    python -m collection.worker --config-yaml <yaml 文本>    # 配置只在内存中传递，不落盘
 
 上行协议（stdout，每个事件一行，普通日志混在同一流中）::
 
@@ -19,7 +20,7 @@ import os
 import sys
 import threading
 
-from collection.config import ConfigError, load_config, validate
+from collection.config import ConfigError, load_config, parse_config, validate
 from collection.progress import ProgressEvent
 from collection.registry import default_registries
 
@@ -58,7 +59,9 @@ def _start_stop_reader(request_stop) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="collection.worker", description="按配置运行一次数据采集")
-    parser.add_argument("--config", required=True, help="采集配置文件路径（YAML）")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", help="采集配置文件路径（YAML）")
+    source.add_argument("--config-yaml", help="采集配置的 YAML 文本（不落盘）")
     args = parser.parse_args(argv)
 
     sys.stdout.reconfigure(line_buffering=True)
@@ -69,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     ensure_runtime_paths()
 
     try:
-        config = load_config(args.config)
+        config = parse_config(args.config_yaml) if args.config_yaml is not None else load_config(args.config)
         errors = validate(config, *default_registries())
     except ConfigError as e:
         emit(sink, "run_end", reason="error", message=str(e), episodes=0, success_total=0,

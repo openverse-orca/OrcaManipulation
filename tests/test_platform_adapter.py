@@ -35,10 +35,18 @@ from collection.device_api import (  # noqa: E402
     UploadFile,
     WorkOrder,  # noqa: E402
 )
+from collection import platform_settings  # noqa: E402
 from collection.platform_settings import (  # noqa: E402
+    Credential,
+    OrderSettings,
     PlatformSettings,
     PlatformSettingsError,
+    credentials_path,
+    load_credentials,
+    load_orders,
     load_settings,
+    save_credentials,
+    save_orders,
     save_settings,
 )
 from collection.registry import default_registries  # noqa: E402
@@ -47,6 +55,7 @@ from collection.work_order_adapter import (  # noqa: E402
     build_config,
     platform_hints,
     remaining_count,
+    suggest_scene,
 )
 
 
@@ -84,10 +93,9 @@ def make_order(**overrides) -> WorkOrder:
     return WorkOrder(**data)
 
 
-def make_settings(tmp_path, **overrides) -> PlatformSettings:
+def make_run(tmp_path, **overrides) -> OrderSettings:
+    """一份工单运行参数。"""
     data = dict(
-        base_url="http://127.0.0.1:8080",
-        credential="secret-token",
         scene_config="example.yaml",
         scene_task="pick_and_place",
         mode="teleop",
@@ -98,15 +106,15 @@ def make_settings(tmp_path, **overrides) -> PlatformSettings:
         format="hdf5",
     )
     data.update(overrides)
-    return PlatformSettings(**data)
+    return OrderSettings(**data)
 
 
 # ---------- 适配 ----------
 
 
 def test_adapter_happy_path(tmp_path, robots, registries):
-    settings = make_settings(tmp_path)
-    config = build_config(make_order(), settings, robots, now=datetime(2026, 12, 11, 15, 30, 0))
+    settings = make_run(tmp_path)
+    config = build_config(make_order(), "dev1", settings, robots, now=datetime(2026, 12, 11, 15, 30, 0))
     assert config.name == "wo_7_20261211_153000"
     assert config.robot == "openloong"
     robot = robots.get("openloong")
@@ -117,7 +125,7 @@ def test_adapter_happy_path(tmp_path, robots, registries):
     assert config.signals.action == robot.ordered("action", ["arm_position_ctrl", "gripper_ctrl"])
     assert config.signals.cameras == ["head", "wrist_l"]                         # 去掉 camera_ 前缀
     assert config.episodes.target_success == 30                                   # max(0, 50 - 20)
-    assert config.platform == PlatformConfig(task_id=7, format="HDF5", batch_size=20)
+    assert config.platform == PlatformConfig(task_id=7, format="HDF5", batch_size=20, credential_id="dev1")
     assert config.storage.format == "hdf5"
     assert config.storage.output_dir == os.path.join(settings.output_root, config.name)
     assert config.scene.config == "example.yaml" and config.scene.task == "pick_and_place"
@@ -126,12 +134,12 @@ def test_adapter_happy_path(tmp_path, robots, registries):
 
 
 def test_adapter_writes_loadable_yaml(tmp_path, robots, registries):
-    config = build_config(make_order(), make_settings(tmp_path), robots)
+    config = build_config(make_order(), "dev1", make_run(tmp_path), robots)
     path = str(tmp_path / "wo.yaml")
     save_config(config, path)
     with open(path, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
-    assert raw["platform"] == {"task_id": 7, "format": "HDF5", "batch_size": 20}
+    assert raw["platform"] == {"task_id": 7, "format": "HDF5", "batch_size": 20, "credential_id": "dev1"}
     loaded = load_config(path)
     assert loaded.platform == config.platform
     assert validate(loaded, *registries) == []
@@ -141,7 +149,7 @@ def test_adapter_keeps_unknown_signal_as_validation_error(tmp_path, robots, regi
     order = make_order(data_config={"state": {"jointNames": ["left_hip"]},
                                     "action": {"actuatorNames": ["ee_target_position"]},
                                     "sensor": {"sensorNames": []}})
-    config = build_config(order, make_settings(tmp_path), robots)
+    config = build_config(order, "dev1", make_run(tmp_path), robots)
     assert config.signals.observation == ["left_hip"]          # 不悄悄丢弃
     errors = validate(config, *registries)
     assert [e.field for e in errors] == ["signals.observation[0]"]
@@ -152,7 +160,7 @@ def test_adapter_reports_part_listed_under_wrong_role(tmp_path, robots, registri
     """部件名机器人认识，但列在了它的信号不具备的角色下：不悄悄丢弃，同样报校验错误。"""
     order = make_order(data_config={"action": {"actuatorNames": ["J_arm_l_01"]},
                                     "state": {"jointNames": ["J_arm_l_01"]}})
-    config = build_config(order, make_settings(tmp_path), robots)
+    config = build_config(order, "dev1", make_run(tmp_path), robots)
     assert config.signals.observation == ["arm_joint_qpos"]
     assert config.signals.action == ["J_arm_l_01"]
     errors = validate(config, *registries)
@@ -160,7 +168,7 @@ def test_adapter_reports_part_listed_under_wrong_role(tmp_path, robots, registri
 
 
 def test_adapter_unknown_camera_is_reported(tmp_path, robots, registries):
-    config = build_config(make_order(camera_names=("camera_zed",)), make_settings(tmp_path), robots)
+    config = build_config(make_order(camera_names=("camera_zed",)), "dev1", make_run(tmp_path), robots)
     errors = validate(config, *registries)
     assert any(e.field == "signals.cameras" and "zed" in e.message for e in errors)
 
@@ -168,14 +176,14 @@ def test_adapter_unknown_camera_is_reported(tmp_path, robots, registries):
 @pytest.mark.parametrize("robot_model", [{"id": 9, "name": "ur5"}, None, {"id": 0, "name": ""}])
 def test_adapter_unknown_robot(tmp_path, robots, robot_model):
     with pytest.raises(WorkOrderError) as info:
-        build_config(make_order(robot_model=robot_model), make_settings(tmp_path), robots)
+        build_config(make_order(robot_model=robot_model), "dev1", make_run(tmp_path), robots)
     assert "机器人型号" in str(info.value)
 
 
 @pytest.mark.parametrize("model_name", ["openloong_2f85_fix_base", "openloong_fix_base"])
 def test_adapter_maps_platform_model_name_to_local_robot(tmp_path, registries, model_name):
     """平台型号名与本地机器人名不同：转换成本地 id，采集配置里用的是本地 id。"""
-    config = build_config(make_order(robot_model={"id": 3, "name": model_name}), make_settings(tmp_path), registries[0])
+    config = build_config(make_order(robot_model={"id": 3, "name": model_name}), "dev1", make_run(tmp_path), registries[0])
     assert config.robot == "openloong"
     assert validate(config, *registries) == []
 
@@ -183,14 +191,14 @@ def test_adapter_maps_platform_model_name_to_local_robot(tmp_path, registries, m
 def test_adapter_null_trajectory_count_means_manual_stop(tmp_path, robots):
     order = make_order(trajectory_count=None)
     assert remaining_count(order) == 0
-    config = build_config(order, make_settings(tmp_path), robots)
+    config = build_config(order, "dev1", make_run(tmp_path), robots)
     assert config.episodes.target_success == 0
     assert build_config(make_order(trajectory_count=5, trajectory_ready_count=8),
-                        make_settings(tmp_path), robots).episodes.target_success == 0
+                        "dev1", make_run(tmp_path), robots).episodes.target_success == 0
 
 
 def test_adapter_keeps_preferred_format_when_allowed(tmp_path, robots):
-    config = build_config(make_order(), make_settings(tmp_path, format="lerobot"), robots)
+    config = build_config(make_order(), "dev1", make_run(tmp_path, format="lerobot"), robots)
     assert (config.storage.format, config.platform.format) == ("lerobot", "LEROBOT")
 
 
@@ -200,14 +208,14 @@ def test_adapter_follows_task_format(tmp_path, robots):
         order = make_order(upload={"partSize": 1024, "maxConcurrency": 1, "formats": [server_format]})
         # 本机首选 RLDS（HDF5 / LEROBOT 的工单）或 HDF5（RLDS 的工单），均不在允许范围内
         preferred = "rlds" if server_format != "RLDS" else "hdf5"
-        config = build_config(order, make_settings(tmp_path, format=preferred), robots)
+        config = build_config(order, "dev1", make_run(tmp_path, format=preferred), robots)
         assert (config.storage.format, config.platform.format) == (local_format, server_format)
 
 
 def test_adapter_rejects_formats_none_of_which_are_supported(tmp_path, robots):
     order = make_order(upload={"partSize": 1024, "maxConcurrency": 1, "formats": []})
     with pytest.raises(WorkOrderError) as info:
-        build_config(order, make_settings(tmp_path), robots)
+        build_config(order, "dev1", make_run(tmp_path), robots)
     assert "无法开始采集" in str(info.value)
 
 
@@ -257,13 +265,14 @@ def test_platform_section_round_trip(tmp_path, registries):
     path = str(tmp_path / "bound.yaml")
     data = legacy_data()
     data["name"] = "wo_7_20261211_153000"
-    data["platform"] = {"task_id": 7, "format": "HDF5", "batch_size": 10}
+    data["platform"] = {"task_id": 7, "format": "HDF5", "batch_size": 10, "credential_id": "dev1"}
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
     config = load_config(path)
-    assert config.platform == PlatformConfig(task_id=7, format="HDF5", batch_size=10)
+    assert config.platform == PlatformConfig(task_id=7, format="HDF5", batch_size=10, credential_id="dev1")
     assert validate(config, *registries) == []
-    assert config.to_dict()["platform"] == {"task_id": 7, "format": "HDF5", "batch_size": 10}
+    assert config.to_dict()["platform"] == {"task_id": 7, "format": "HDF5", "batch_size": 10,
+                                            "credential_id": "dev1"}
 
 
 @pytest.mark.parametrize("section", ["x", 7, []])
@@ -280,13 +289,16 @@ def test_platform_section_must_be_mapping(tmp_path, section):
 
 def test_platform_validation_rules(tmp_path, registries):
     config = CollectionConfig.from_dict({**legacy_data(), "platform": {"task_id": 7, "format": "LEROBOT",
-                                                                     "batch_size": 20}})
+                                                                     "batch_size": 20, "credential_id": "dev1"}})
     errors = {(e.field, e.message) for e in validate(config, *registries)}
     assert [e.field for e in validate(config, *registries)] == ["platform.format"]
     assert any("HDF5" in message for field, message in errors)
-    bad = CollectionConfig.from_dict({**legacy_data(), "platform": {"task_id": 0, "format": "HDF5",
-                                                                   "batch_size": 0}})
+    bad = CollectionConfig.from_dict({**legacy_data(), "platform": {"task_id": 0, "format": "HDF5", "batch_size": 0,
+                                                                   "credential_id": "dev1"}})
     assert [e.field for e in validate(bad, *registries)] == ["platform.task_id", "platform.batch_size"]
+    legacy = CollectionConfig.from_dict({**legacy_data(), "platform": {"task_id": 7, "format": "HDF5",
+                                                                       "batch_size": 5}})
+    assert [e.message for e in validate(legacy, *registries)] == ["未指定设备凭证"]     # 旧配置没有记录设备凭证
 
 
 def test_platform_lerobot_ignores_foreign_output_dir(tmp_path, registries):
@@ -296,21 +308,56 @@ def test_platform_lerobot_ignores_foreign_output_dir(tmp_path, registries):
     base = {**legacy_data(), "storage": {"format": "lerobot", "output_dir": str(output), "options": {}}}
     errors = validate(CollectionConfig.from_dict(base), *registries)
     assert [e.field for e in errors] == ["storage.output_dir"]
-    bound = {**base, "platform": {"task_id": 7, "format": "LEROBOT", "batch_size": 5}}
+    bound = {**base, "platform": {"task_id": 7, "format": "LEROBOT", "batch_size": 5, "credential_id": "dev1"}}
     assert [e.field for e in validate(CollectionConfig.from_dict(bound), *registries)] == []
 
 
-# ---------- 平台设置 ----------
+# ---------- 平台设置、设备凭证与工单运行参数 ----------
 
 
 def test_settings_round_trip(tmp_path):
     path = tmp_path / "platform.json"
-    settings = make_settings(tmp_path, batch_size=8)
-    assert save_settings(settings, path) == path
-    loaded = load_settings(path)
-    assert loaded == settings
+    assert save_settings(PlatformSettings(base_url="http://127.0.0.1:8080"), path) == path
+    assert load_settings(path) == PlatformSettings(base_url="http://127.0.0.1:8080")
+    assert json.loads(path.read_text(encoding="utf-8")) == {"base_url": "http://127.0.0.1:8080", "version": 2}
+
+
+def test_legacy_settings_are_migrated(tmp_path, monkeypatch):
+    """旧版设置里的设备凭证迁入凭证列表；服务器地址保留，运行参数没有对应的工单，不保留。"""
+    monkeypatch.setattr(platform_settings, "settings_path", lambda: tmp_path / "platform.json")
+    legacy = {"base_url": "http://127.0.0.1:8080", "credential": "secret-token",
+              "scene_config": "example.yaml", "version": 1}
+    (tmp_path / "platform.json").write_text(json.dumps(legacy), encoding="utf-8")
+    assert load_settings() == PlatformSettings(base_url="http://127.0.0.1:8080")
+    assert load_credentials() == [Credential("dev1", "", "secret-token")]
+    assert stat.S_IMODE(os.stat(credentials_path()).st_mode) == 0o600
+    assert json.loads((tmp_path / "platform.json").read_text(encoding="utf-8")) == {
+        "base_url": "http://127.0.0.1:8080", "version": 2}
+    save_credentials([Credential("dev1", "一号机", "secret-token")])           # 设备名称由心跳下发后保存
+    load_settings()                                                # 已迁移的设置不会被再次迁移
+    assert load_credentials() == [Credential("dev1", "一号机", "secret-token")]
+
+
+def test_credentials_round_trip(tmp_path):
+    path = tmp_path / "credentials.json"
+    items = [Credential("dev1", "一号机", "token-a"), Credential("dev2", "二号机", "token-b")]
+    assert save_credentials(items, path) == path
+    assert load_credentials(path) == items
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert json.loads(path.read_text(encoding="utf-8"))["credential"] == "secret-token"
+    assert platform_settings.new_credential_id(items) == "dev3"
+    assert platform_settings.new_credential_id([Credential("dev3", "x", "y")]) == "dev2"
+
+
+def test_orders_are_stored_per_credential_and_work_order(tmp_path):
+    path = tmp_path / "work_orders.json"
+    orders = {"dev1": {"7": OrderSettings(scene_config="example.yaml", output_root="/data/a")},
+              "dev2": {"7": OrderSettings(scene_config="other.yaml", output_root="/data/b")}}
+    assert save_orders(orders, path) == path
+    assert load_orders(path) == orders                              # 同一工单在不同凭证下各有一份
+    assert load_orders(tmp_path / "absent.json") == {}
+    path.write_text('{"orders": []}', encoding="utf-8")
+    with pytest.raises(PlatformSettingsError):
+        load_orders(path)
 
 
 def test_settings_missing_file_gives_defaults(tmp_path):
@@ -322,17 +369,36 @@ def test_settings_invalid_content_is_reported(tmp_path):
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(PlatformSettingsError):
         load_settings(path)
-    path.write_text('{"pico_port": "8001"}', encoding="utf-8")
+    orders = tmp_path / "work_orders.json"
+    orders.write_text('{"orders": {"dev1": {"7": {"pico_port": "8001"}}}}', encoding="utf-8")
     with pytest.raises(PlatformSettingsError) as info:
-        load_settings(path)
+        load_orders(orders)
     assert "pico_port" in str(info.value)
-    path.write_text("[]", encoding="utf-8")
-    with pytest.raises(PlatformSettingsError):
-        load_settings(path)
+    for broken in ('{"base_url": 5}', "[]"):
+        path.write_text(broken, encoding="utf-8")
+        with pytest.raises(PlatformSettingsError):
+            load_settings(path)
 
 
-def test_settings_repr_hides_credential(tmp_path):
-    assert "secret-token" not in repr(make_settings(tmp_path))
+def test_settings_repr_hides_credential():
+    assert "secret-token" not in repr(Credential("dev1", "一号机", "secret-token"))
+
+
+def test_config_bound_to_platform_needs_a_credential(tmp_path, registries):
+    config = build_config(make_order(), "dev1", make_run(tmp_path), registries[0])
+    config.platform.credential_id = ""
+    assert [e.message for e in validate(config, *registries) if e.field == "platform.credential_id"] == ["未指定设备凭证"]
+
+
+def test_suggested_scene_follows_platform_hint(registries):
+    """平台填写的场景名与本地场景的标题一致时预选该场景；任务类型对得上时一并预选。"""
+    scenes = registries[3]
+    scene = scenes.scenes()[0]
+    task = scenes.tasks(scene.id)[0]
+    hinted = make_order(data_config={"scene": scene.title, "taskType": task})
+    assert suggest_scene(hinted, scenes) == (scene.id, task)
+    unknown = make_order(data_config={"scene": "不存在的场景", "taskType": "抓取"})
+    assert suggest_scene(unknown, scenes) == ("", "")
 
 
 # ---------- 设备端 API 客户端 ----------

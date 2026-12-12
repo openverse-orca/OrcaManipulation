@@ -12,7 +12,7 @@ from typing import Callable
 from collection.batching import RunBatches
 from collection.config import CollectionConfig, ConfigError, SceneConfig, validate
 from collection.device_api import DeviceApiClient, RequestsTransport
-from collection.platform_settings import PlatformSettingsError, load_settings
+from collection.platform_settings import PlatformSettingsError, load_credentials, load_settings
 from collection.progress import PHASE_INIT, ProgressCallback, ProgressEvent
 from collection.registry import (
     FormatContext,
@@ -85,18 +85,26 @@ class CollectionRunner:
         self._shutdown_manager: Callable[[], None] = lambda: None
         self._client = client
         if config.platform is not None and client is None:
-            self._client = self._platform_client()
+            self._client = self._platform_client(config.platform.credential_id)
 
     @staticmethod
-    def _platform_client() -> DeviceApiClient:
-        """绑定平台工单的运行需要平台地址与设备凭证，取自本地平台设置。"""
+    def _platform_client(credential_id: str) -> DeviceApiClient:
+        """绑定平台工单的运行需要服务器地址与设备凭证：地址取自平台设置，凭证按配置里记录的
+        设备凭证 id 从本地凭证列表读取。"""
         try:
             settings = load_settings()
+            credentials = load_credentials()
         except PlatformSettingsError as e:
             raise ConfigError(str(e)) from e
-        if not settings.base_url or not settings.credential:
-            raise ConfigError("尚未配置数据平台：请在“平台工单”页的平台设置中填写服务器地址和设备凭证")
-        return DeviceApiClient(settings.credential, RequestsTransport(settings.base_url))
+        if not settings.base_url:
+            raise ConfigError("尚未配置数据平台：请在“平台工单”页的平台设置中填写服务器地址")
+        credential = next((item for item in credentials if item.id == credential_id), None)
+        if credential is None:
+            raise ConfigError("本次采集使用的设备凭证已不存在：请在“平台工单”页重新选择设备凭证后再开始采集")
+        try:
+            return DeviceApiClient(credential.credential, RequestsTransport(settings.base_url))
+        except ValueError as e:                  # 凭证为空等无效取值
+            raise ConfigError(f"设备凭证无效：{e}") from e
 
     def request_stop(self) -> None:
         """请求优雅停止：主循环在当前操作结束后退出。幂等，可从任意线程调用。"""

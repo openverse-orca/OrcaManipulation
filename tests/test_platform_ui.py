@@ -4,6 +4,7 @@
 
     PYTHONPATH=src python -m pytest tests/test_platform_ui.py -q
 """
+import json
 import os
 import sys
 import time
@@ -21,14 +22,16 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from collection import platform_settings  # noqa: E402
-from collection.config import load_config, validate  # noqa: E402
+from collection.config import dump_config, parse_config, validate  # noqa: E402
 from collection.device_api import DeviceApiError, HeartbeatResult, WorkOrder, WorkOrderSummary  # noqa: E402
-from collection.platform_settings import PlatformSettings, load_settings  # noqa: E402
+from collection.platform_settings import Credential, OrderSettings, PlatformSettings, load_orders, load_settings  # noqa: E402
 from collection.progress import ProgressEvent  # noqa: E402
 from collection.registry import default_registries  # noqa: E402
 from collection_ui import config_store  # noqa: E402
 from collection_ui.app import MainWindow  # noqa: E402
+from collection_ui.pages import platform_page as platform_page_module  # noqa: E402
 from collection_ui.pages import precheck_dialog  # noqa: E402
+from collection_ui.pages.credentials_dialog import CredentialsDialog  # noqa: E402
 from collection_ui.pages.platform_page import PlatformPage  # noqa: E402
 from collection_ui.pages.platform_settings_dialog import PlatformSettingsDialog  # noqa: E402
 from collection_ui.pages.precheck_dialog import PrecheckDialog  # noqa: E402
@@ -113,18 +116,16 @@ def make_order(**overrides) -> WorkOrder:
 
 @pytest.fixture
 def settings(tmp_path) -> PlatformSettings:
-    return PlatformSettings(
-        base_url="http://127.0.0.1:8080", credential="secret-token", scene_config="example.yaml",
-        scene_task="pick_and_place", mode="teleop", output_root=str(tmp_path / "orca_data"), batch_size=5,
-        format="hdf5")
+    return PlatformSettings(base_url="http://127.0.0.1:8080")
 
 
 @pytest.fixture
 def settings_file(tmp_path, monkeypatch, settings) -> str:
-    """把平台设置文件重定向到临时目录并写入一份完整的设置。"""
+    """把平台设置文件重定向到临时目录，写入服务器地址和一份设备凭证。"""
     path = tmp_path / "platform.json"
     monkeypatch.setattr(platform_settings, "settings_path", lambda: path)
     platform_settings.save_settings(settings, path)
+    platform_settings.save_credentials([Credential("dev1", "测试设备", "secret-token")])
     return str(path)
 
 
@@ -240,23 +241,44 @@ def test_default_client_is_none_without_settings(tmp_path, monkeypatch):
 # ---------- 设置对话框 ----------
 
 
-def test_settings_dialog_round_trip(qapp, settings):
-    robots, modes, formats, scenes = default_registries()
-    dialog = PlatformSettingsDialog(settings, scenes, modes, formats)
+def test_settings_dialog_round_trip(qapp, settings, monkeypatch):
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warned.append(args[2]))
+    dialog = PlatformSettingsDialog(settings)
     assert dialog.settings() == settings
     dialog._base_url.setText("http://10.0.0.5:8080/")
-    dialog._credential.setText("")
-    dialog._batch_size.setValue(12)
     assert dialog.settings().base_url == "http://10.0.0.5:8080"                     # 去掉末尾斜杠
-    dialog.accept()                                                                # 凭证缺失：不能保存
-    assert dialog.result() != QDialog.DialogCode.Accepted
-    dialog._credential.setText("new-token")
+    dialog._base_url.setText("10.0.0.5:8080")
+    dialog.accept()
+    assert dialog.result() != QDialog.DialogCode.Accepted                    # 地址不以 http:// 开头：不能保存
+    assert len(warned) == 1                                                    # 原因弹窗提示，不占用对话框空间
+    dialog._base_url.setText("http://10.0.0.5:8080")
     dialog.accept()
     assert dialog.result() == QDialog.DialogCode.Accepted
-    saved = dialog.settings()
-    assert saved.credential == "new-token" and saved.batch_size == 12
-    assert saved.scene_config == "example.yaml" and saved.scene_task == "pick_and_place"
-    assert saved.format == "hdf5" and saved.output_root == settings.output_root
+    assert dialog.settings() == PlatformSettings(base_url="http://10.0.0.5:8080")
+    dialog.close()
+
+
+def test_credentials_dialog_adds_and_removes(qapp, monkeypatch):
+    """设备凭证不设名称：名称取自平台上的设备名称。"""
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warned.append(args[2]))
+    dialog = CredentialsDialog([Credential("dev1", "一号机", "token-a")])
+    dialog._add()
+    assert [item.id for item in dialog.credentials()] == ["dev1", "dev2"]
+    dialog._credential.setText("token-b")
+    dialog._list.setCurrentRow(0)
+    dialog._delete()
+    assert dialog.credentials() == [Credential("dev2", "", "token-b")]
+    assert dialog._list.item(0).text() == "设备 dev2"                                  # 未取到设备名称时用编号显示
+    dialog._credential.setText("")
+    dialog.accept()
+    assert dialog.result() != QDialog.DialogCode.Accepted                    # 凭证不能为空
+    assert warned == ["设备 dev2 的设备凭证不能为空"]
+    dialog._buttons.button("add").x() < dialog._buttons.button("done").x()   # 按钮靠左排列
+    dialog._credential.setText("token-b")
+    dialog.accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
     dialog.close()
 
 
@@ -289,7 +311,13 @@ def test_page_lists_work_orders_and_shows_details(page):
     assert platform_page._tile_ready._value.text() == "20"
     assert platform_page._tile_target._value.text() == "50"
     assert platform_page._tile_remaining._value.text() == "30"
-    assert platform_page._actions.button("start").isEnabled()
+    assert not platform_page._actions.button("start").isEnabled()              # 还没选场景和场景任务
+    assert not platform_page._scene_hint.isHidden()
+
+
+def choose_scene(page: PlatformPage, scene="example.yaml", task="pick_and_place") -> None:
+    page._scene.setCurrentIndex(page._scene.findData(scene))
+    page._task.setCurrentIndex(page._task.findData(task))
 
 
 def test_page_shows_updated_counts_after_upload(page):
@@ -304,27 +332,108 @@ def test_page_shows_updated_counts_after_upload(page):
     assert platform_page._tile_remaining._value.text() == "29"
 
 
-def test_start_collection_adapts_then_runs_precheck(page, monkeypatch):
+def test_start_collection_adapts_then_runs_precheck(page, monkeypatch, tmp_path):
     platform_page, _client = page
     wait_until(lambda: platform_page._list.count() == 1)
     select_order(platform_page)
+    choose_scene(platform_page)                                                  # 工单详情里直接选场景和场景任务
+    platform_page._output_root.set_path(str(tmp_path / "orca_data"))
+    platform_page._pico_port.setValue(9001)
+    assert platform_page._actions.button("start").isEnabled()
     checked, started = [], []
     monkeypatch.setattr(PrecheckDialog, "exec",
                         lambda self: checked.append(self.windowTitle()) or QDialog.DialogCode.Accepted)
-    platform_page.start_requested.connect(lambda path, resume: started.append((path, resume)))
+    platform_page.start_requested.connect(lambda config, resume: started.append((config, resume)))
     platform_page.start_collection()
     assert len(checked) == 1 and checked[0].startswith("启动采集：wo_7_")        # 走原有的启动前检查
-    config = load_config(started[0][0])
+    config = started[0][0]
     assert config.name.startswith("wo_7_") and config.platform.task_id == 7
-    assert config.platform.batch_size == 5 and config.episodes.target_success == 30
+    assert config.platform.credential_id == "dev1"                               # 采集子进程按它读取设备凭证
+    assert config.platform.batch_size == OrderSettings().batch_size
+    assert config.episodes.target_success == 30 and config.pico_port == 9001
+    assert config.scene.config == "example.yaml" and config.scene.task == "pick_and_place"
+    assert config.storage.output_dir.startswith(str(tmp_path / "orca_data"))
     assert validate(config, *default_registries()) == []
     assert started[0][1] is True                                               # HDF5 支持续采
+    assert parse_config(dump_config(config)) == config                          # 传给采集子进程的内存配置不丢失内容
+    assert not (tmp_path / "configs").exists()                                 # 工单配置不再写入配置目录
+    assert load_orders()["dev1"]["7"].pico_port == 9001                        # 运行参数按「设备凭证 + 工单」保存
 
 
-def test_start_collection_blocks_precheck_failure(page, monkeypatch):
+def test_run_settings_are_kept_per_work_order(page, tmp_path):
+    """每个工单各有一份运行参数；新工单沿用同一设备凭证下最近配置过的工单的值。"""
+    platform_page, client = page
+    client.orders = [WorkOrderSummary(7, "搬运训练", "WORKING", 50, 20),
+                     WorkOrderSummary(8, "抓取训练", "PENDING", None, 0)]
+    wait_until(lambda: platform_page._list.count() == 2)
+    select_order(platform_page)
+    platform_page._pico_port.setValue(9001)
+    client.detail = make_order(task_id=8, name="抓取训练", state="PENDING", trajectory_count=None)
+    platform_page._list.setCurrentRow(1)
+    wait_until(lambda: platform_page._order is not None and platform_page._order.task_id == 8)
+    assert platform_page._pico_port.value() == 9001                            # 沿用工单 #7 的运行参数
+    platform_page._pico_port.setValue(9002)
+    client.detail = make_order()                                               # 假客户端对任何工单 ID 都返回同一个详情
+    platform_page._list.setCurrentRow(0)
+    wait_until(lambda: platform_page._order is not None and platform_page._order.task_id == 7)
+    assert platform_page._pico_port.value() == 9001                            # 不受工单 #8 影响
+    saved = load_orders()["dev1"]
+    assert (saved["7"].pico_port, saved["8"].pico_port) == (9001, 9002)
+    assert list(saved) == ["7", "8"]                                           # 最近配置过的工单排在最后
+
+
+def test_switching_credential_restarts_heartbeat_and_prunes_its_orders(page, monkeypatch):
+    platform_page, client = page
+    wait_until(lambda: platform_page._list.count() == 1)
+    platform_page._orders = {"dev1": {"7": OrderSettings()}, "dev2": {}}
+    platform_settings.save_credentials([
+        Credential("dev1", "一号机", "token-a"), Credential("dev2", "二号机", "token-b")])
+    platform_page._reload_credentials()
+    assert platform_page._credential.count() == 2 and platform_page._credential_id == "dev1"
+    used = []
+    monkeypatch.setattr(platform_page_module, "default_client",
+                        lambda credential_id: used.append(credential_id) or client)
+    platform_page._credential.setCurrentIndex(1)
+    assert platform_page._credential_id == "dev2" and used == ["dev2"]
+    assert platform_page._list.count() == 0                                    # 上一个凭证的工单不再显示
+
+    class Dialog(CredentialsDialog):
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def credentials(self):
+            return [Credential("dev2", "二号机", "token-b")]
+
+    monkeypatch.setattr("collection_ui.pages.platform_page.CredentialsDialog", Dialog)
+    platform_page.manage_credentials()
+    assert platform_settings.load_credentials() == [Credential("dev2", "二号机", "token-b")]
+    assert load_orders() == {"dev2": {}}                                        # 被删除凭证的工单运行参数一并删除
+    assert platform_page._credential.count() == 1 and platform_page._credential_id == "dev2"
+
+
+def test_data_format_is_decided_by_the_work_order(page, tmp_path):
+    """数据格式由工单允许上传的格式决定：界面上只显示结果，不能选择。"""
+    platform_page, client = page
+    client.detail = make_order(upload={"partSize": 1024, "maxConcurrency": 1, "formats": ["LEROBOT"]})
+    wait_until(lambda: platform_page._list.count() == 1)
+    select_order(platform_page)
+    wait_until(lambda: platform_page._order is not None and platform_page._order.task_id == 7)
+    assert "LeRobot" in platform_page._format.text()          # 按工单指定的格式
+    assert platform_page._current_run().format == "lerobot"   # 生成的采集配置使用工单指定的格式
+    client.detail = make_order(upload={"formats": ["UNKNOWN"]})
+    client.orders = [make_order(upload={"formats": ["UNKNOWN"]})]
+    platform_page._render_order()
+    platform_page._order = client.detail
+    platform_page._render_order()
+    assert "无法开始采集" in platform_page._format.text()      # 工单允许的格式本机都不支持
+
+
+def test_start_collection_blocks_precheck_failure(page, monkeypatch, tmp_path):
     platform_page, _client = page
     wait_until(lambda: platform_page._list.count() == 1)
     select_order(platform_page)
+    choose_scene(platform_page)
+    platform_page._output_root.set_path(str(tmp_path / "orca_data"))
     started = []
     monkeypatch.setattr(PrecheckDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
     platform_page.start_requested.connect(lambda path, resume: started.append(path))
@@ -362,19 +471,19 @@ def test_start_collection_reports_unregistered_robot(page, monkeypatch):
 def test_open_settings_saves_and_reloads_service(page, monkeypatch, settings):
     platform_page, _client = page
     reloaded = []
-    monkeypatch.setattr(platform_page._service, "start", lambda: reloaded.append(True))
+    monkeypatch.setattr(platform_page._service, "start", lambda *args: reloaded.append(args))
 
     class Dialog(PlatformSettingsDialog):
         def exec(self):
             return QDialog.DialogCode.Accepted
 
         def settings(self):
-            return PlatformSettings(**{**settings.__dict__, "batch_size": 3})
+            return PlatformSettings(base_url="http://10.0.0.5:8080")
 
     monkeypatch.setattr("collection_ui.pages.platform_page.PlatformSettingsDialog", Dialog)
     platform_page.open_settings()
-    assert load_settings().batch_size == 3                                  # 保存到本地设置文件
-    assert reloaded == [True]                                               # 并按新的设置重新加载心跳服务
+    assert load_settings().base_url == "http://10.0.0.5:8080"                  # 保存到本地设置文件
+    assert reloaded == [()]                                                      # 并按新的设置重新加载心跳服务
 
 
 def test_open_settings_reports_unreadable_file(qapp, tmp_path, monkeypatch):
@@ -428,9 +537,33 @@ def test_run_page_without_platform_hides_upload_state(qapp):
         page.shutdown()
 
 
+def test_page_loads_migrated_credential_on_first_launch(qapp, tmp_path, monkeypatch):
+    """旧版设置只有一份 platform.json：页面第一次打开时凭证下拉框里就是迁移出来的那份凭证。"""
+    monkeypatch.setattr(platform_settings, "settings_path", lambda: tmp_path / "platform.json")
+    (tmp_path / "platform.json").write_text(json.dumps({"base_url": "http://127.0.0.1:8080",
+                                                        "credential": "secret-token"}), encoding="utf-8")
+    service = PlatformService(lambda: FakeClient())
+    page = PlatformPage(default_registries(), service)
+    try:
+        assert page._credential.count() == 1 and page._credential_id == "dev1"
+        assert page._credential.itemText(0) == "设备 dev1"                          # 设备名称要等平台心跳下发
+    finally:
+        service.stop()
+        page.close()
+
+
+def test_device_name_from_heartbeat_is_saved_and_shown(page, monkeypatch):
+    platform_page, client = page
+    client.heartbeat = lambda: HeartbeatResult("2026-12-11T15:30:00", (7,), device_name="一号采集机")
+    wait_until(lambda: platform_settings.load_credentials()
+               == [Credential("dev1", "一号采集机", "secret-token")])
+    wait_until(lambda: platform_page._credential.itemText(0) == "一号采集机")
+
+
 def test_main_window_registers_platform_page(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(config_store, "CONFIG_DIR", str(tmp_path / "configs"))
-    monkeypatch.setattr("collection_ui.platform_service.default_client", lambda: None)
+    monkeypatch.setattr(platform_settings, "settings_path", lambda: tmp_path / "platform.json")   # 不读写真实配置目录
+    monkeypatch.setattr("collection_ui.platform_service.default_client", lambda *args: None)
     window = MainWindow()
     try:
         assert [spec.id for spec in window.registry.specs()] == ["home", "platform", "run"]

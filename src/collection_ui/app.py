@@ -6,7 +6,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from collection.config import ConfigError, load_config
+from collection.config import CollectionConfig, ConfigError, load_config
 from collection.registry import default_registries
 from collection_ui.pages.home_page import HomePage
 from collection_ui.pages.platform_page import PlatformPage
@@ -39,13 +39,19 @@ class MainWindow(AppShell):
         self.show_page(HOME_PAGE)
         self.platform_service.start()
 
-    def _start_collection(self, config_path: str, supports_resume: bool) -> None:
-        name = os.path.splitext(os.path.basename(config_path))[0]
+    def _start_collection(self, config, supports_resume: bool) -> None:
+        """``config`` 为本地配置文件路径（手动创建的配置），或内存中的配置对象（平台工单，不落盘）。"""
+        if isinstance(config, CollectionConfig):
+            name = config.name
+            has_platform = config.platform is not None
+        else:
+            name = os.path.splitext(os.path.basename(config))[0]
+            has_platform = self._bound_to_platform(config)
         # 采集运行期间由采集子进程向平台发送心跳，界面进程暂停
         self.platform_service.pause()
         self.show_page(RUN_PAGE)
         self.set_sidebar_enabled(False)
-        self.run_page.start(config_path, name, supports_resume, has_platform=self._bound_to_platform(config_path))
+        self.run_page.start(config, name, supports_resume, has_platform=has_platform)
 
     @staticmethod
     def _bound_to_platform(config_path: str) -> bool:

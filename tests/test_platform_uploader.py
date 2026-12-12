@@ -22,7 +22,7 @@ if SRC_DIR not in sys.path:
 from collection.batching import RunBatches  # noqa: E402
 from collection.config import CollectionConfig, ConfigError, PlatformConfig  # noqa: E402
 from collection.device_api import DeviceApiClient, DeviceApiError  # noqa: E402
-from collection.platform_settings import PlatformSettings  # noqa: E402
+from collection.platform_settings import Credential, PlatformSettings  # noqa: E402
 from collection.progress import (  # noqa: E402
     EVENT_UPLOAD_DONE,
     EVENT_UPLOAD_FAILED,
@@ -398,21 +398,33 @@ def test_runner_without_platform_needs_no_platform_settings(monkeypatch):
 
 def test_runner_with_platform_requires_platform_settings(monkeypatch):
     config = legacy_config()
-    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20)
+    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20, credential_id="dev1")
+    monkeypatch.setattr("collection.runner.load_credentials", lambda: [Credential("dev1", "一号机", "token")])
     monkeypatch.setattr("collection.runner.load_settings", lambda: PlatformSettings())
     with pytest.raises(ConfigError) as info:
         CollectionRunner(config, lambda event: None)
     assert "尚未配置数据平台" in str(info.value)
     monkeypatch.setattr("collection.runner.load_settings",
-                        lambda: PlatformSettings(base_url="http://127.0.0.1:8080/", credential="token"))
+                        lambda: PlatformSettings(base_url="http://127.0.0.1:8080/"))
     runner = CollectionRunner(config, lambda event: None)
     assert runner._client is not None
     runner.request_stop()
 
 
+def test_runner_rejects_credential_that_no_longer_exists(monkeypatch):
+    config = legacy_config()
+    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20, credential_id="dev9")
+    monkeypatch.setattr("collection.runner.load_settings",
+                        lambda: PlatformSettings(base_url="http://127.0.0.1:8080/"))
+    monkeypatch.setattr("collection.runner.load_credentials", lambda: [Credential("dev1", "一号机", "token")])
+    with pytest.raises(ConfigError) as info:
+        CollectionRunner(config, lambda event: None)
+    assert "设备凭证" in str(info.value)
+
+
 def test_runner_rejects_settings_file_that_cannot_be_read(monkeypatch):
     config = legacy_config()
-    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20)
+    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20, credential_id="dev1")
     from collection.platform_settings import PlatformSettingsError
 
     def broken():

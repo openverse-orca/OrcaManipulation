@@ -172,20 +172,24 @@ class Banner(QFrame):
 class ActionButtons(QWidget):
     """一行操作按钮，按加入顺序从左到右排列。"""
 
-    def __init__(self, buttons: list[tuple[str, str, str]], parent=None):
-        """``buttons`` 每项为（文字, kind, objectName）；kind 见样式表中的 ``QPushButton[kind]``。"""
+    def __init__(self, buttons: list[tuple[str, str, str]], parent=None, align: str = "right"):
+        """``buttons`` 每项为（文字, kind, objectName）；kind 见样式表中的 ``QPushButton[kind]``。
+        ``align`` 取 ``right``（默认，按钮靠右）或 ``left``（按钮靠左）。"""
         super().__init__(parent)
         self._buttons: dict[str, QPushButton] = {}
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 16)
         layout.setSpacing(8)
+        if align == "left":
+            layout.addStretch(1)
         for text, kind, object_name in buttons:
             button = QPushButton(text)
             button.setProperty("kind", kind)
             button.setObjectName(object_name)
             layout.addWidget(button)
             self._buttons[object_name] = button
-        layout.addStretch(1)
+        if align != "left":
+            layout.addStretch(1)
 
     def button(self, object_name: str) -> QPushButton:
         return self._buttons[object_name]

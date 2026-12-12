@@ -22,7 +22,7 @@ if SRC_DIR not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from collection.config import CollectionConfig, PlatformConfig  # noqa: E402
-from collection.device_api import DeviceApiClient, HeartbeatResult, StreamCamera, StreamSession  # noqa: E402
+from collection.device_api import DeviceApiClient, HeartbeatResult, StreamCamera, parse_stream_cameras  # noqa: E402
 from collection.progress import (  # noqa: E402
     EVENT_STREAM,
     EVENT_WORKER_HEARTBEAT,
@@ -50,7 +50,7 @@ from collection.uploader import BatchUploader  # noqa: E402
 
 TOKEN = "s3cr3t-tok@en"
 CAMERA = StreamCamera("cam_head", "rtsp://127.0.0.1:8554/d1s2/cam_head", TOKEN)
-SESSIONS = (StreamSession("123", (CAMERA,)),)
+CAMERAS = (CAMERA,)
 
 
 def nal(nal_type: int, payload: bytes = b"\x01\x02") -> bytes:
@@ -176,8 +176,8 @@ class Harness:
         self.outputs[-1].mux_error = self.mux_error
         return self.outputs[-1]
 
-    def apply(self, sessions=SESSIONS):
-        self.relay.apply(sessions)
+    def apply(self, cameras=CAMERAS):
+        self.relay.apply(cameras)
 
     def stop(self):
         self.relay.stop()
@@ -235,13 +235,18 @@ def test_timestamps_are_relative_to_first_frame_and_monotonic():
 
 
 class StreamClient:
-    """按 ``payload`` 回应心跳的假平台客户端。"""
+    """按 ``payload`` 回应心跳的假平台客户端；``calls`` 记录已收到的心跳次数。"""
 
     def __init__(self, payload):
         self.payload = payload
+        self.calls = 0
 
     def heartbeat(self):
+        self.calls += 1
         return HeartbeatResult("2026-12-11T15:30:00", (7,), self.payload)
+
+
+OMITTED = object()      # 心跳响应不带 ``streams`` 字段
 
 
 class FakeTransport:
@@ -250,34 +255,49 @@ class FakeTransport:
 
     def send(self, method, path, body=None, headers=None):
         data = {"serverTime": "2026-12-11T15:30:00", "collectTaskIds": [7]}
-        if self.streams is not None:
+        if self.streams is not OMITTED:
             data["streams"] = self.streams
         return 200, json.dumps({"code": 0, "message": "ok", "data": data}).encode("utf-8")
 
 
+def test_parse_stream_cameras_reads_the_flat_list_and_skips_malformed_entries():
+    assert parse_stream_cameras([
+        None,                                                           # null 条目：跳过
+        "junk",                                                         # 不是对象：跳过
+        {"cameraName": "c", "publishUrl": "rtsp://h/x", "publishToken": "t"},
+        {"cameraName": "no_url", "publishToken": "x"},                 # 缺地址：跳过
+        {"cameraName": "no_token", "publishUrl": "rtsp://h/x"},        # 缺令牌：跳过
+        {"publishUrl": "rtsp://h/x", "publishToken": "t"},             # 缺相机名：跳过
+        {"cameraName": 5, "publishUrl": "rtsp://h/x", "publishToken": "t"},     # 字段类型不对：跳过
+    ]) == (StreamCamera("c", "rtsp://h/x", "t"),)
+
+
+def test_parse_stream_cameras_distinguishes_an_empty_list_from_no_instruction():
+    assert parse_stream_cameras([]) == ()                       # 空列表：停止全部推流
+    for value in (None, "junk", {}, {"cameraName": "c"}, 0, False):   # 缺失、null 或不是列表：未下发指令
+        assert parse_stream_cameras(value) is None
+
+
 def test_heartbeat_streams_are_optional_and_tolerate_bad_entries():
-    result = DeviceApiClient("credential", FakeTransport(None)).heartbeat()
-    assert (result.server_time, result.collect_task_ids, result.streams) == ("2026-12-11T15:30:00", (7,), ())
+    for transport in (FakeTransport(OMITTED), FakeTransport(None)):      # 字段缺失或为 null：保持当前推流
+        assert DeviceApiClient("credential", transport).heartbeat().streams is None
+    assert DeviceApiClient("credential", FakeTransport([])).heartbeat().streams == ()
+    assert DeviceApiClient("credential", FakeTransport("junk")).heartbeat().streams is None
 
     result = DeviceApiClient("credential", FakeTransport([
-        {"sessionId": "123", "cameras": [
-            {"cameraName": "cam_head", "publishUrl": "rtsp://host:8554/d1s2/cam_head", "publishToken": TOKEN},
-            {"cameraName": "cam_wrist", "publishUrl": "rtsp://host:8554/d1s2/cam_wrist", "publishToken": "wrist"},
-            {"cameraName": "no_url", "publishToken": "x"},                  # 缺地址：跳过
-            "junk",                                                       # 不是对象：跳过
-        ]},
-        {"sessionId": "456", "cameras": []},                               # 没有相机：跳过
-        {"cameras": [{"cameraName": "c", "publishUrl": "rtsp://h/x", "publishToken": "t"}]},  # 缺会话号：跳过
+        {"cameraName": "cam_head", "publishUrl": "rtsp://host:8554/d1s2/cam_head", "publishToken": TOKEN},
+        {"cameraName": "cam_wrist", "publishUrl": "rtsp://host:8554/d1s2/cam_wrist", "publishToken": "wrist"},
+        {"cameraName": "no_url", "publishToken": "x"},                  # 缺地址：跳过
+        "junk",                                                       # 不是对象：跳过
     ])).heartbeat()
-    assert result.collect_task_ids == (7,)
-    assert [(s.session_id, [c.camera_name for c in s.cameras]) for s in result.streams] == [("123", ["cam_head", "cam_wrist"])]
-    assert result.streams[0].cameras[1] == StreamCamera("cam_wrist", "rtsp://host:8554/d1s2/cam_wrist", "wrist")
+    assert (result.server_time, result.collect_task_ids) == ("2026-12-11T15:30:00", (7,))
+    assert result.streams == (StreamCamera("cam_head", "rtsp://host:8554/d1s2/cam_head", TOKEN),
+                              StreamCamera("cam_wrist", "rtsp://host:8554/d1s2/cam_wrist", "wrist"))
 
 
 def test_stream_objects_never_print_the_token():
     camera = StreamCamera("cam_head", "rtsp://host:8554/x", TOKEN)
-    session = StreamSession("123", (camera,))
-    for holder in (camera, session, HeartbeatResult("t", (7,), (session,))):
+    for holder in (camera, HeartbeatResult("t", (7,), (camera,))):
         assert TOKEN not in repr(holder)
         assert TOKEN not in str(holder)
         assert "cam_head" in repr(holder)
@@ -298,11 +318,17 @@ def test_relay_starts_at_first_keyframe_and_derives_timestamps_from_frames():
     assert [p.is_keyframe for p in packets] == [True, False, False]
     assert all(p.pts_ns == p.dts_ns for p in packets)
     assert states(harness.events) == [STREAM_CONNECTING, STREAM_PUBLISHING]
-    assert harness.relay.status() == {"cam_head": {"state": STREAM_PUBLISHING, "frames": 3, "message": "",
-                                                   "reconnects": 0}}
+    status = harness.relay.status()
+    assert {k: v for k, v in status["cam_head"].items() if k != "elapsed"} == {
+        "state": STREAM_PUBLISHING, "frames": 3, "message": "", "reconnects": 0}
+    assert status["cam_head"]["elapsed"] >= 0
+    # 推流进行中会周期上报，界面据此显示已推时长
+    wait_until(lambda: len(states(harness.events)) >= 3)
+    assert set(states(harness.events)) == {STREAM_CONNECTING, STREAM_PUBLISHING}
 
     harness.stop()
-    assert states(harness.events) == [STREAM_CONNECTING, STREAM_PUBLISHING, STREAM_STOPPED]
+    assert states(harness.events)[:2] == [STREAM_CONNECTING, STREAM_PUBLISHING]
+    assert states(harness.events)[-1] == STREAM_STOPPED
     assert harness.sources[0].closed and harness.outputs[0].closed
     assert harness.relay.status()["cam_head"]["state"] == STREAM_STOPPED
     assert TOKEN not in json.dumps([e.data for e in harness.events])
@@ -314,18 +340,18 @@ def test_apply_is_idempotent_and_stops_cameras_missing_from_later_heartbeats():
     wait_until(lambda: states(harness.events) == [STREAM_CONNECTING, STREAM_PUBLISHING])
     before = (len(harness.sources), len(harness.events))
     harness.apply()                                     # 同一份心跳重复到达：什么都不做
-    harness.apply(list(SESSIONS))
+    harness.apply(list(CAMERAS))
     time.sleep(0.05)
     assert (len(harness.sources), len(harness.events)) == before
 
     wrist = StreamCamera("cam_wrist", "rtsp://127.0.0.1:8554/d1s2/cam_wrist", "wrist")
-    harness.apply([StreamSession("123", (wrist,))])      # cam_head 从心跳中消失
+    harness.apply((wrist,))                             # cam_head 从心跳中消失
     assert states(harness.events) == [STREAM_CONNECTING, STREAM_PUBLISHING, STREAM_STOPPED]
     assert harness.sources[0].closed                     # 立即打断阻塞中的取帧
     wait_until(lambda: harness.outputs[0].closed)
     wait_until(lambda: states(harness.events, "cam_wrist")[-1:] == [STREAM_PUBLISHING])
 
-    harness.apply(())                                    # 心跳不再带 streams：全部停止
+    harness.apply(())                                    # 心跳下发空列表：全部停止
     wait_until(lambda: states(harness.events, "cam_wrist")[-1:] == [STREAM_STOPPED])
     assert harness.sources[1].closed
     harness.stop()
@@ -362,7 +388,7 @@ def test_unusable_publish_url_fails_without_retrying():
     camera = StreamCamera("cam_head", "media:8554/no-host", TOKEN)
     relay = track(StreamRelay(lambda c: sources.append(c) or iter(()), AvOutputFactory(), events.append,
                               sleep=lambda stop_event, delay: delays.append(delay) or False))
-    relay.apply([StreamSession("123", (camera,))])
+    relay.apply((camera,))
     assert relay.status()["cam_head"]["state"] == STREAM_FAILED   # 目标不合法：立即失败
     time.sleep(0.05)
     assert delays == [] and sources == []                         # 不取帧、不重试
@@ -414,7 +440,7 @@ def test_apply_and_stop_do_not_block_on_a_stuck_source():
 
     relay = track(StreamRelay(lambda camera: StuckSource(), lambda camera: FakeOutput(), lambda event: None))
     started = time.monotonic()
-    relay.apply(SESSIONS)
+    relay.apply(CAMERAS)
     try:
         wait_until(entered.is_set)
         relay.apply(())
@@ -429,17 +455,26 @@ def test_apply_and_stop_do_not_block_on_a_stuck_source():
 
 
 def test_uploader_hands_heartbeat_streams_to_the_relay():
-    client = StreamClient(SESSIONS)
+    client = StreamClient(CAMERAS)
     harness = Harness([(1_000_000_000, KEYFRAME)])
-    events = []
-    uploader = BatchUploader(client, 7, "HDF5", events.append, heartbeat_interval=0.02,
-                             on_heartbeat=harness.relay.apply)
+    events, applied = [], []
+
+    def on_heartbeat(cameras):
+        applied.append(cameras)
+        harness.relay.apply(cameras)
+
+    uploader = BatchUploader(client, 7, "HDF5", events.append, heartbeat_interval=0.02, on_heartbeat=on_heartbeat)
     uploader.start()
     try:
         wait_until(lambda: harness.relay.status().get("cam_head", {}).get("state") == STREAM_PUBLISHING)
-        client.payload = ()                                 # 心跳不再带 streams：停止推流
+        beating = client.calls
+        client.payload = None                                 # 心跳不再带 streams：保持当前推流
+        wait_until(lambda: client.calls >= beating + 3)
+        assert harness.relay.status()["cam_head"]["state"] == STREAM_PUBLISHING
+        client.payload = ()                                   # 心跳下发空列表：停止全部推流
         wait_until(lambda: harness.relay.status()["cam_head"]["state"] == STREAM_STOPPED)
         assert len(harness.sources) == 1                    # 心跳反复到达，同一路相机只启动一次
+        assert applied[-1] == () and None not in applied       # 未下发推流指令的心跳不调用处理函数
     finally:
         uploader.finish(2)
         harness.stop()
@@ -447,12 +482,27 @@ def test_uploader_hands_heartbeat_streams_to_the_relay():
     assert harness.sources[0].closed
 
 
+def test_first_heartbeat_is_sent_as_soon_as_the_uploader_starts():
+    """采集开始后的第一次心跳立即发出，不等一个心跳间隔：推流指令随第一次心跳到达。"""
+    client = StreamClient(CAMERAS)
+    harness = Harness([(1_000_000_000, KEYFRAME)])
+    uploader = BatchUploader(client, 7, "HDF5", lambda event: None, heartbeat_interval=3600,
+                             on_heartbeat=harness.relay.apply)
+    uploader.start()
+    try:
+        wait_until(lambda: harness.relay.status().get("cam_head", {}).get("state") == STREAM_PUBLISHING)
+        assert client.calls == 1
+    finally:
+        uploader.finish(2)
+        harness.stop()
+
+
 def test_uploader_survives_a_broken_heartbeat_handler():
     def broken(result):
         raise RuntimeError("处理推流指令出错")
 
     events = []
-    uploader = BatchUploader(StreamClient(SESSIONS), 7, "HDF5", events.append, heartbeat_interval=0.02,
+    uploader = BatchUploader(StreamClient(CAMERAS), 7, "HDF5", events.append, heartbeat_interval=0.02,
                              on_heartbeat=broken)
     uploader.start()
     wait_until(lambda: [e.data["state"] for e in events if e.event == EVENT_WORKER_HEARTBEAT] == ["online"])
@@ -490,13 +540,13 @@ def test_runner_resolves_camera_port_through_public_recorder_api(camera_server, 
         "storage": {"format": "hdf5", "output_dir": "/tmp/legacy", "options": {}},
         "episodes": {"target_success": 5}, "scene": {"config": "example.yaml", "task": "pick_and_place"},
     })
-    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20)
+    config.platform = PlatformConfig(task_id=7, format="HDF5", batch_size=20, credential_id="dev1")
     events = []
-    runner = CollectionRunner(config, events.append, client=StreamClient(SESSIONS))
+    runner = CollectionRunner(config, events.append, client=StreamClient(CAMERAS))
     uploader, _batches, streams = runner._start_upload("hdf5", "/tmp/legacy", None, None, "openloong", {}, {})
     manager = FakeRecorderManager({("cam_head", "color"): port, ("cam_head", "depth"): port + 1})
     try:
-        streams.relay.apply(SESSIONS)                      # 相机尚未启动：解析不到端口，等待重试
+        streams.relay.apply(CAMERAS)                      # 相机尚未启动：解析不到端口，等待重试
         wait_until(lambda: STREAM_RECONNECTING in states(events))
         assert "视频流尚未就绪" in last_message(events)
         assert TOKEN not in json.dumps([e.data for e in events])
@@ -547,7 +597,7 @@ def test_websocket_frame_source_relays_frames_from_a_local_server(camera_server)
     events, outputs = [], []
     relay = track(StreamRelay(WebSocketFrameSourceFactory(lambda camera: port),
                               lambda camera: outputs.append(FakeOutput()) or outputs[-1], events.append))
-    relay.apply(SESSIONS)
+    relay.apply(CAMERAS)
     try:
         wait_until(lambda: outputs and len(outputs[0].packets) == 2)
         assert [(p.pts_ns, p.is_keyframe) for p in outputs[0].packets] == [(0, True), (33_966_667, False)]
@@ -605,18 +655,25 @@ def test_run_page_shows_a_status_line_per_camera(qapp, monkeypatch):
     monkeypatch.setattr(page._process, "start", lambda config_path: None)
     page.start("/tmp/x.yaml", "x", True, has_platform=True)
     assert page._stream_state.text() == ""
-    for camera, state, frames, message in [
-        ("cam_head", STREAM_PUBLISHING, 12, ""),
-        ("cam_wrist", STREAM_RECONNECTING, 0, "ConnectionRefusedError: 视频流尚未就绪"),
-        ("cam_left", STREAM_FAILED, 0, "推流地址不合法"),
-        ("cam_right", STREAM_STOPPED, 4, "采集已结束"),
+    for camera, state, message in [
+        ("cam_head", STREAM_PUBLISHING, ""),
+        ("cam_wrist", STREAM_RECONNECTING, "ConnectionRefusedError: 视频流尚未就绪"),
+        ("cam_left", STREAM_FAILED, "推流地址不合法"),
+        ("cam_right", STREAM_STOPPED, "采集已结束"),
     ]:
-        page._on_event(ProgressEvent(EVENT_STREAM, {"camera": camera, "state": state, "frames": frames,
-                                                    "message": message}))
+        page._on_event(ProgressEvent(EVENT_STREAM, {"camera": camera, "state": state, "elapsed": 185 if
+                                                    camera == "cam_head" else 0, "message": message}))
     text = page._stream_state.text()
     assert text.startswith("实时预览推流：")
-    assert "cam_head 推流中（12 帧）" in text
+    assert "cam_head 推流中（已推流 3 分 05 秒）" in text, text
+    assert page._stream_tick.isActive(), "有相机在推流时每秒刷新已推时长"
     assert "cam_wrist 重连中：ConnectionRefusedError: 视频流尚未就绪" in text
     assert "cam_left 推流失败：推流地址不合法" in text
     assert "cam_right 已停止" in text and "采集已结束" not in text
+
+    # 推流结束后停止计时
+    page._on_event(ProgressEvent(EVENT_STREAM, {"camera": "cam_head", "state": STREAM_STOPPED, "elapsed": 0,
+                                                "message": "采集已结束"}))
+    assert not page._stream_tick.isActive()
+    assert "已推流" not in page._stream_state.text()
     page._running = False                                      # 进程从未启动：无需等待退出
