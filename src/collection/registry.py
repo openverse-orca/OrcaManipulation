@@ -169,6 +169,13 @@ def _robot_from_definition(robot_id: str) -> RobotConfig:
     )
 
 
+# 平台机器人型号名 → 本地机器人 id。平台按型号名下发工单，与本地登记名不一致的在这里对应
+PLATFORM_ROBOT_ALIASES = {
+    "openloong_2f85_fix_base": "openloong",
+    "openloong_fix_base": "openloong",
+}
+
+
 class RobotRegistry:
     def __init__(self):
         self._factories: dict[str, Callable[[], RobotConfig]] = {
@@ -183,7 +190,13 @@ class RobotRegistry:
     def ids(self) -> list[str]:
         return list(self._factories) + [k for k in self._cache if k not in self._factories]
 
+    @staticmethod
+    def resolve(robot_id: str) -> str:
+        """平台机器人型号名 → 本地机器人 id；没有对应的别名时原样返回。"""
+        return PLATFORM_ROBOT_ALIASES.get(robot_id, robot_id)
+
     def get(self, robot_id: str) -> RobotConfig:
+        robot_id = self.resolve(robot_id)
         if robot_id in self._cache:
             return self._cache[robot_id]
         if robot_id not in self._factories:
@@ -311,12 +324,16 @@ def _prepare_rlds(ctx: FormatContext, storage) -> Callable[[], None]:
     return writer.close
 
 
-def _prepare_lerobot(ctx: FormatContext, storage) -> Callable[[], None]:
+def open_lerobot_batch(ctx: FormatContext, storage, root: str):
+    """在 ``root`` 处新建（或恢复）一个 LeRobot 数据集、注入存储层，返回数据集 writer。
+
+    平台工单运行时每批数据写到一个全新的数据集目录，用它轮换到下一个目录。
+    """
     from dataStorage.lerobot_data_storage import LeRobotDatasetWriter
 
     writer = LeRobotDatasetWriter.create(
         repo_id=ctx.options["repo_id"],
-        root=storage.dataset_path,
+        root=root,
         fps=ctx.options["fps"],
         cameras_conf=ctx.cameras_conf,
         state_dim=storage.state_dim,
@@ -328,6 +345,11 @@ def _prepare_lerobot(ctx: FormatContext, storage) -> Callable[[], None]:
     )
     storage.configure_lerobot(env=ctx.env, cameras_conf=ctx.cameras_conf, writer=writer, task=ctx.options["task"])
     writer.__enter__()
+    return writer
+
+
+def _prepare_lerobot(ctx: FormatContext, storage) -> Callable[[], None]:
+    writer = open_lerobot_batch(ctx, storage, storage.dataset_path)
     return lambda: writer.__exit__(None, None, None)
 
 

@@ -156,6 +156,9 @@ class HomePage(QWidget):
             ("06 场景", config.scene.config),
             ("06 任务", task),
         ]
+        if config.platform is not None:
+            rows.append(("07 平台工单", f"工单 #{config.platform.task_id} · 服务端格式 {config.platform.format}"
+                                      f" · 每批 {config.platform.batch_size} 集"))
         self._fill_details(rows)
         self._advanced.setText(
             f"OrcaGym 地址 {config.orcagym_addr}    Pico 端口 {config.pico_port}    "

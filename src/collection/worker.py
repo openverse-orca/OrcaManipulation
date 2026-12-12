@@ -32,6 +32,18 @@ def emit(sink, event: str, **data) -> None:
     sink(ProgressEvent(event, data))
 
 
+class StatusLineSink:
+    """线程安全的状态行输出：采集线程与平台上传线程共用 stdout，整行一次写出以免交错。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __call__(self, event: ProgressEvent) -> None:
+        with self._lock:
+            sys.stdout.write(event.to_line() + "\n")
+            sys.stdout.flush()
+
+
 def _start_stop_reader(request_stop) -> None:
     """后台线程读取 stdin：收到 ``stop`` 或 stdin 关闭时请求优雅停止。"""
 
@@ -51,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.stdout.reconfigure(line_buffering=True)
     sys.stdout.reconfigure(encoding="utf-8")
-    sink = lambda event: print(event.to_line(), flush=True)  # noqa: E731
+    sink = StatusLineSink()
     from collection.runtime_paths import ensure_runtime_paths
 
     ensure_runtime_paths()
@@ -80,7 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     summary = runner.run()
     emit(sink, "run_end", reason=summary.reason, episodes=summary.episodes,
          success_total=summary.success_total, incomplete=summary.incomplete,
-         output_path=summary.output_path, message=summary.message)
+         output_path=summary.output_path, message=summary.message,
+         uploaded_batches=summary.uploaded_batches, failed_batches=summary.failed_batches,
+         pending_batches=summary.pending_batches)
     return EXIT_RUNTIME_ERROR if summary.reason == REASON_ERROR else EXIT_OK
 
 

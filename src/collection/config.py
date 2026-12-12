@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 CONFIG_VERSION = 1
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]*$")
+DEFAULT_BATCH_SIZE = 20
+# 本地存储格式 → 数据平台的数据格式名（工单 upload.formats 中使用的名字）
+SERVER_FORMATS = {"hdf5": "HDF5", "robomimic": "HDF5", "lerobot": "LEROBOT", "rlds": "RLDS"}
 
 
 def is_valid_name(name: str) -> bool:
@@ -59,6 +62,14 @@ class SceneConfig:
 
 
 @dataclass
+class PlatformConfig:
+    """绑定到数据平台工单的配置：采集时把数据分批上传到平台。"""
+    task_id: int                      # 平台工单的采集任务 ID
+    format: str                       # 服务端数据格式名，见 ``SERVER_FORMATS``
+    batch_size: int = DEFAULT_BATCH_SIZE   # 每批包含的集数
+
+
+@dataclass
 class CollectionConfig:
     name: str
     robot: str = "openloong"
@@ -75,10 +86,15 @@ class CollectionConfig:
     created_at: str = ""
     updated_at: str = ""
     version: int = CONFIG_VERSION
+    # 绑定平台工单时存在；不带 platform 的 YAML 行为与之前完全一致
+    platform: PlatformConfig | None = None
 
     def to_dict(self) -> dict:
         data = asdict(self)
         data["mjc_agent_prefix"] = self.mjc_agent_prefix or ""
+        if self.platform is None:
+            # 未绑定平台工单时不输出 platform 键，保持既有 YAML 内容不变
+            data.pop("platform")
         return data
 
     @classmethod
@@ -93,6 +109,9 @@ class CollectionConfig:
         unknown = [k for k in data if k not in known]
         if unknown:
             raise ConfigError(f"配置中有无法识别的字段: {unknown}")
+        raw_platform = data.get("platform")
+        if raw_platform is not None and not isinstance(raw_platform, dict):
+            raise ConfigError(f"platform 应为映射，实际为 {type(raw_platform).__name__}")
         try:
             return cls(
                 name=data["name"],
@@ -109,6 +128,7 @@ class CollectionConfig:
                 mjc_agent_prefix=data.get("mjc_agent_prefix") or None,
                 created_at=data.get("created_at", ""),
                 updated_at=data.get("updated_at", ""),
+                platform=section("platform", PlatformConfig) if raw_platform is not None else None,
             )
         except KeyError as e:
             raise ConfigError(f"配置缺少必需字段 {e}") from e
@@ -186,7 +206,9 @@ def _validate_fields(config, robots, modes, formats, scenes) -> list[ValidationE
         spec = formats.get(config.storage.format)
         for key, message in spec.option_errors(config.storage.options).items():
             errors.append(ValidationError(f"storage.options.{key}", message))
-        if spec.clears_output_dir and isinstance(config.storage.output_dir, str) \
+        # 平台工单运行时 LeRobot 每批写入全新的子目录，不会清空输出目录本身
+        if spec.clears_output_dir and config.platform is None \
+                and isinstance(config.storage.output_dir, str) \
                 and _is_foreign_dir(config.storage.output_dir):
             errors.append(ValidationError(
                 "storage.output_dir",
@@ -211,11 +233,26 @@ def _validate_fields(config, robots, modes, formats, scenes) -> list[ValidationE
         errors.append(ValidationError("time_step", "必须为正数"))
     if not _is_count(config.pico_port) or config.pico_port >= 65536:
         errors.append(ValidationError("pico_port", "端口必须是 1–65535 之间的整数"))
+    platform = config.platform
+    if platform is not None:
+        if not _is_positive(platform.task_id):
+            errors.append(ValidationError("platform.task_id", "平台工单 ID 必须是正整数"))
+        if not _is_positive(platform.batch_size):
+            errors.append(ValidationError("platform.batch_size", "批次大小必须是正整数"))
+        expected = SERVER_FORMATS.get(config.storage.format)
+        if platform.format != expected:
+            errors.append(ValidationError(
+                "platform.format",
+                f"存储格式 {config.storage.format} 对应的服务端格式应为 {expected}，实际为 {platform.format}"))
     return errors
 
 
 def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_positive(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _is_foreign_dir(path: str) -> bool:

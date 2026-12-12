@@ -181,7 +181,9 @@ def build_signal_catalog(
     motor_names = [n for a in arms for n in a.params["motors_names"]]
     ee_sites = [a.params["ee_site_name"] for a in arms]
     ee_sides = [a.side for a in arms]
-    gripper_joints = [n for g in grippers for n in g.params["joint_names"]]
+    # 夹爪关节 = 驱动关节（joint_names）+ 连杆随动关节（passive_joint_names，可选）
+    gripper_joints = [n for g in grippers
+                      for n in [*g.params["joint_names"], *g.params.get("passive_joint_names", [])]]
     gripper_actuators = [n for g in grippers for n in g.params["actuator_names"]]
     gripper_sides = [g.side for g in grippers]
     gripper_max = [float(r[1]) for g in grippers for r in g.params["actuator_ranges"]]

@@ -6,13 +6,24 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
+from collection.batching import RunBatches
 from collection.config import CollectionConfig, ConfigError, SceneConfig, validate
+from collection.device_api import DeviceApiClient, RequestsTransport
+from collection.platform_settings import PlatformSettingsError, load_settings
 from collection.progress import PHASE_INIT, ProgressCallback, ProgressEvent
-from collection.registry import FormatContext, ModeContext, default_registries, make_close_callback
+from collection.registry import (
+    FormatContext,
+    ModeContext,
+    default_registries,
+    make_close_callback,
+    open_lerobot_batch,
+)
 from collection.robot_profile import ConfigurableRobotProfile
+from collection.streamer import AvOutputFactory, StreamRelay, WebSocketFrameSourceFactory
+from collection.uploader import DRAIN_TIMEOUT, BatchUploader, UploadBatch
 
 logger = logging.getLogger("collection")
 
@@ -34,6 +45,20 @@ class RunSummary:
     output_path: str
     incomplete: bool = False
     message: str = ""
+    uploaded_batches: int = 0      # 以下三项仅在配置绑定平台工单时有意义
+    failed_batches: int = 0        # 上传失败的批次数
+    pending_batches: int = 0      # 运行结束时仍未上传完的批次数
+
+
+@dataclass
+class LiveStreams:
+    """采集期间的相机实时预览推流。
+
+    ``recorder_manager`` 由主线程在相机启动后填入，供推流线程解析各相机的视频流端口；填入之前
+    无法解析端口，推流线程会按退避间隔重试。
+    """
+    relay: StreamRelay
+    recorder_manager: list = field(default_factory=list)
 
 
 class CollectionRunner:
@@ -41,11 +66,14 @@ class CollectionRunner:
 
     Args:
         config: 采集配置。
-        event_sink: 进度事件接收函数，每个事件调用一次。
+        event_sink: 进度事件接收函数，每个事件调用一次。绑定平台工单时还会收到上传线程发出的事件，
+            因此须保证线程安全。
         registries: （机器人、模式、格式、场景）注册表；缺省使用内置注册表。
+        client: 平台设备端 API 客户端；配置绑定平台工单时使用，缺省根据本地平台设置创建。
     """
 
-    def __init__(self, config: CollectionConfig, event_sink: Callable[[ProgressEvent], None], registries=None):
+    def __init__(self, config: CollectionConfig, event_sink: Callable[[ProgressEvent], None], registries=None,
+                 client: DeviceApiClient | None = None):
         self._robots, self._modes, self._formats, self._scenes = registries or default_registries()
         errors = validate(config, self._robots, self._modes, self._formats, self._scenes)
         if errors:
@@ -55,6 +83,20 @@ class CollectionRunner:
         self._stop_lock = threading.Lock()
         self._stop_requested = False
         self._shutdown_manager: Callable[[], None] = lambda: None
+        self._client = client
+        if config.platform is not None and client is None:
+            self._client = self._platform_client()
+
+    @staticmethod
+    def _platform_client() -> DeviceApiClient:
+        """绑定平台工单的运行需要平台地址与设备凭证，取自本地平台设置。"""
+        try:
+            settings = load_settings()
+        except PlatformSettingsError as e:
+            raise ConfigError(str(e)) from e
+        if not settings.base_url or not settings.credential:
+            raise ConfigError("尚未配置数据平台：请在“平台工单”页的平台设置中填写服务器地址和设备凭证")
+        return DeviceApiClient(settings.credential, RequestsTransport(settings.base_url))
 
     def request_stop(self) -> None:
         """请求优雅停止：主循环在当前操作结束后退出。幂等，可从任意线程调用。"""
@@ -90,12 +132,22 @@ class CollectionRunner:
         scene_manager = SceneManager(config.orcagym_addr, config=scene_yaml)
         storage = self._formats.build(fmt.id, profile, output_dir, options)
         progress = ProgressCallback(self._sink, config.episodes.target_success, storage)
-        self._count_saved(storage, progress)
-        self._feed_command_observation(storage, profile, fmt.id)
         manager = self._build_manager(robot, profile, storage, device, scene_manager, default_joint_values)
+        uploader, batches, streams = self._start_upload(fmt.id, output_dir, storage, manager.env, robot.id,
+                                                        cameras_conf, options)
+        self._count_saved(storage, progress, batches)
+        self._feed_command_observation(storage, profile, fmt.id)
         close_format: Callable[[], None] | None = None
+        closed = False
         run_entered = False
         result = RunSummary(0, 0, config.episodes.target_success, REASON_USER_STOP, storage.dataset_path)
+
+        def run_close() -> None:
+            """收尾回调：执行格式收尾。收尾正常完成时，整场数据才算完整。"""
+            nonlocal closed
+            if close_format is not None:
+                close_format()
+                closed = True
 
         try:
             scene_manager.show_ui_message(1, "开始仿真程序，请按左右摇杆进行操作", "0xffff00", showtime=10)
@@ -107,10 +159,18 @@ class CollectionRunner:
             mode.setup(ModeContext(robot, manager, env))
             manager.set_task(self._create_task(env, scene_yaml, config.scene))
             storage.setup_cameras(env, cameras_conf, show_viewer=fmt.show_viewer)
-            close_format = fmt.prepare(FormatContext(env, robot.id, cameras_conf, options), storage) or (lambda: None)
+            if streams is not None:
+                # 相机已启动：把录制管理器交给推流线程解析端口（管理器只能在主线程创建）
+                streams.recorder_manager.append(env.get_recorder_manager())
+            context = FormatContext(env, robot.id, cameras_conf, options)
+            if batches is not None and batches.needs_dataset_rotation:
+                batches.open_first_dataset()
+                close_format = batches.close_dataset
+            else:
+                close_format = fmt.prepare(context, storage) or (lambda: None)
             manager.save_video = fmt.id == "hdf5"
             manager.register_episode_callback(progress)
-            manager.register_episode_callback(make_close_callback(close_format))
+            manager.register_episode_callback(make_close_callback(run_close))
             self._shutdown_manager = manager.request_shutdown
             if self._stop_received():
                 result.reason = REASON_USER_STOP
@@ -123,8 +183,15 @@ class CollectionRunner:
             result.reason = REASON_ERROR
             result.message = str(e)
         finally:
-            if not run_entered and close_format is not None:
-                close_format()
+            if not run_entered:
+                run_close()
+            if batches is not None:
+                batches.finish(complete=closed)
+            if streams is not None:
+                try:
+                    streams.relay.stop()      # 先停推流，再关闭仿真环境（相机视频流随之中断）
+                except Exception:
+                    logger.exception("停止相机推流失败")
             try:
                 self._shutdown_manager = lambda: None
                 manager.env.close()
@@ -134,6 +201,11 @@ class CollectionRunner:
                 scene_manager.cleanup_spawned()
             except Exception:
                 logger.exception("清理场景失败")
+            if uploader is not None:
+                stats = uploader.finish(DRAIN_TIMEOUT)
+                result.uploaded_batches = stats.uploaded
+                result.failed_batches = stats.failed
+                result.pending_batches = stats.pending
 
         result.episodes = progress.episodes
         result.success_total = progress.success_total
@@ -163,14 +235,54 @@ class CollectionRunner:
             mjc_agent_prefix=self._config.mjc_agent_prefix,
         )
 
+    def _start_upload(self, format_id: str, output_dir: str, storage, env, robot_id: str, cameras_conf: dict,
+                      options: dict):
+        """绑定平台工单时启动后台上传线程和相机推流并创建批次规划；否则返回 ``(None, None, None)``。
+
+        推流指令随心跳响应下发（见 ``collection.streamer``）。推流线程通过公共接口
+        ``env.get_recorder_manager().get_recorder(相机名).port`` 解析相机视频流的端口。
+        """
+        platform = self._config.platform
+        if platform is None:
+            return None, None, None
+
+        recorder_manager: list = []      # 主线程在相机启动后填入，推流线程只读
+
+        def resolve_port(camera_name: str) -> int | None:
+            """按相机名解析视频流的 WebSocket 端口；相机尚未启动时返回 ``None``，推流线程稍后重试。"""
+            if not recorder_manager:
+                return None
+            recorder = recorder_manager[0].get_recorder(camera_name)
+            return None if recorder is None else recorder.port
+
+        streams = LiveStreams(
+            StreamRelay(WebSocketFrameSourceFactory(resolve_port), AvOutputFactory(), self._sink), recorder_manager)
+        uploader = BatchUploader(self._client, platform.task_id, platform.format, self._sink,
+                                 on_heartbeat=streams.relay.apply)
+        uploader.start()
+
+        def enqueue(root: str, paths: list[str], episodes: int) -> None:
+            uploader.enqueue(UploadBatch(root, tuple(paths), platform.format, platform.task_id, episodes))
+
+        batches = RunBatches(
+            format_id, platform.batch_size, output_dir, enqueue,
+            open_dataset=lambda path: open_lerobot_batch(
+                FormatContext(env, robot_id, cameras_conf, options), storage, path))
+        return uploader, batches, streams
+
     @staticmethod
-    def _count_saved(storage, progress: ProgressCallback) -> None:
-        """统计实际写入的集数：``save_data`` 正常返回才计数。"""
+    def _count_saved(storage, progress: ProgressCallback, batches: RunBatches | None = None) -> None:
+        """统计实际写入的集数：``save_data`` 正常返回才计数；绑定平台工单时同时登记一个批次。"""
         original = storage.save_data
+        # HDF5 保存后存储层会切换到新的集目录，所以要在保存前记下当前集目录
+        track_dir = batches is not None and hasattr(storage, "get_current_unit_path")
 
         def counted(*args, **kwargs):
+            episode_dir = storage.get_current_unit_path() if track_dir else None
             result = original(*args, **kwargs)
             progress.note_saved()
+            if batches is not None:
+                batches.note_saved(episode_dir)
             return result
 
         storage.save_data = counted

@@ -129,6 +129,7 @@ class ConfigWizard(QWidget):
             pico_port=base.pico_port,
             mjc_agent_prefix=base.mjc_agent_prefix,
             created_at=base.created_at,
+            platform=base.platform,
         )
 
     def _finish(self) -> None:

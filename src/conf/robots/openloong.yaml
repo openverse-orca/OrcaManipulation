@@ -64,12 +64,18 @@ r_arm:
   ee_site_name: ee_center_site_r
 gripper_l:
   joint_names: [l_left_driver_joint]
+  # 连杆随动关节：不单独驱动，只作为观测信号采集（平台型号按这些关节名列出夹爪状态）
+  passive_joint_names: [l_left_spring_link_joint, l_left_follower, l_right_driver_joint, l_right_spring_link_joint,
+    l_right_follower_joint]
   actuator_names: [l_fingers_actuator]
   actuator_ranges:
   - [0, 255]
   init_ctrl: [0]
 gripper_r:
   joint_names: [r_right_driver_joint]
+  # 连杆随动关节：不单独驱动，只作为观测信号采集（平台型号按这些关节名列出夹爪状态）
+  passive_joint_names: [r_left_driver_joint, r_left_spring_link_joint, r_left_follower, r_right_spring_link_joint,
+    r_right_follower_joint]
   actuator_names: [r_fingers_actuator]
   actuator_ranges:
   - [0, 255]

@@ -49,6 +49,10 @@ class CollectionProcess(QObject):
         if self._process.state() == QProcess.ProcessState.Running:
             self._process.write(b"stop\n")
 
+    def waitForFinished(self, timeout_ms: int = 30000) -> bool:
+        """等待子进程退出；``timeout_ms`` 毫秒内退出返回 True。"""
+        return self._process.waitForFinished(timeout_ms)
+
     def _read_output(self) -> None:
         self._buffer += bytes(self._process.readAll())
         while b"\n" in self._buffer:

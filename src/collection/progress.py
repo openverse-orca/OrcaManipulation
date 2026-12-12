@@ -14,6 +14,32 @@ PHASE_INIT = "init"
 PHASE_RUNNING = "running"
 PHASE_FINALIZING = "finalizing"
 
+# 平台上传事件（子进程 → 界面），数据字段：
+#   upload_pending:  batch_key, pending          批次已产生、排队等待上传；pending = 当前排队的批次数
+#   upload_start:    batch_key, files, bytes, pending
+#   upload_progress: batch_key, file, part, parts, sent, total   一个分片上传完成
+#   upload_done:     batch_key, files, bytes, duplicate          duplicate=True 表示服务端已有该批次、已跳过
+#   upload_failed:   batch_key, reason, fatal                   fatal=True 表示设备凭证失效，后续批次不再尝试
+#   heartbeat:       state                          采集子进程与平台的连接状态：online / offline / invalid
+#   stream:          camera, state, message, frames  相机实时预览推流状态，见下方 STREAM_*；message 不含推流令牌
+EVENT_UPLOAD_PENDING = "upload_pending"
+EVENT_UPLOAD_START = "upload_start"
+EVENT_UPLOAD_PROGRESS = "upload_progress"
+EVENT_UPLOAD_DONE = "upload_done"
+EVENT_UPLOAD_FAILED = "upload_failed"
+EVENT_WORKER_HEARTBEAT = "heartbeat"
+EVENT_STREAM = "stream"
+
+STATE_ONLINE = "online"
+STATE_OFFLINE = "offline"
+STATE_INVALID = "invalid"
+
+STREAM_CONNECTING = "connecting"        # 正在连接相机视频流，尚未推出画面
+STREAM_PUBLISHING = "publishing"        # 正在推流
+STREAM_RECONNECTING = "reconnecting"    # 连接断开或尚未建立，正在按退避间隔重试
+STREAM_STOPPED = "stopped"              # 平台不再要求推流，或采集已结束
+STREAM_FAILED = "failed"                # 推流目标无法使用（如地址不合法），重试也不会成功
+
 
 @dataclass(frozen=True)
 class ProgressEvent:

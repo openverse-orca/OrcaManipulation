@@ -4,7 +4,15 @@ from __future__ import annotations
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 
-from collection.progress import PHASE_FINALIZING, PHASE_INIT, PHASE_RUNNING, ProgressEvent
+from collection.progress import (
+    PHASE_FINALIZING,
+    PHASE_INIT,
+    PHASE_RUNNING,
+    STREAM_FAILED,
+    STREAM_PUBLISHING,
+    STREAM_RECONNECTING,
+    ProgressEvent,
+)
 from collection_ui.process.collection_process import CollectionProcess
 from collection_ui.widgets.displays import LogConsole, StatTile, StatusDot
 from collection_ui.widgets.pickers import ActionButtons, Banner, Divider
@@ -22,6 +30,11 @@ REASON_TEXT = {
 }
 STOP_HINT = "再次点击“停止采集”会强制结束进程；强制结束时当前这一集不会保存。"
 RLDS_HINT = "RLDS 格式只在正常收尾后数据才完整，请等待“采集已停止”再关闭窗口。"
+UPLOAD_HINT = "强制结束进程会中断正在进行的上传，未上传的批次保留在输出目录中。"
+HEARTBEAT_TEXT = {"online": "采集进程与平台保持连接", "offline": "采集进程与平台失去连接",
+                  "invalid": "设备凭证无效"}
+STREAM_TEXT = {"connecting": "连接中", STREAM_PUBLISHING: "推流中", STREAM_RECONNECTING: "重连中",
+               "stopped": "已停止", STREAM_FAILED: "推流失败"}
 
 
 class RunPage(QWidget):
@@ -73,6 +86,37 @@ class RunPage(QWidget):
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
+
+        # 平台上传状态：仅绑定平台工单的运行显示
+        self._tile_uploaded = StatTile("已上传批次", "0")
+        self._tile_upload_failed = StatTile("上传失败批次", "0")
+        self._tile_upload_waiting = StatTile("待上传批次", "0")
+        self._platform_state = QLabel("")
+        self._platform_state.setObjectName("Caption")
+        self._platform_state.setWordWrap(True)
+        upload_tiles = QHBoxLayout()
+        upload_tiles.setSpacing(16)
+        for tile in (self._tile_uploaded, self._tile_upload_failed, self._tile_upload_waiting):
+            upload_tiles.addWidget(tile)
+        upload_tiles.addStretch(1)
+        upload_box = QVBoxLayout()
+        upload_box.setSpacing(6)
+        upload_box.addLayout(upload_tiles)
+        upload_box.addWidget(self._platform_state)
+        # 各相机的实时预览推流状态（平台要求推流时才有内容）
+        self._stream_state = QLabel("")
+        self._stream_state.setObjectName("Caption")
+        self._stream_state.setWordWrap(True)
+        upload_box.addWidget(self._stream_state)
+        self._upload_panel = QWidget()
+        self._upload_panel.setLayout(upload_box)
+        self._upload_panel.setVisible(False)
+        self._batches = 0
+        self._batches_done = 0
+        self._batches_failed = 0
+        self._seen_batches: set[str] = set()
+        self._streams: dict[str, tuple[str, int, str]] = {}      # 相机名 → (状态, 已推帧数, 说明)
+        self._has_platform = False
         self._progress.setTextVisible(False)
         self._output = QLabel("")
         self._output.setObjectName("Mono")
@@ -93,6 +137,7 @@ class RunPage(QWidget):
         body.addLayout(header)
         body.addLayout(tiles)
         body.addWidget(self._progress)
+        body.addWidget(self._upload_panel)
         body.addWidget(self._output_caption)
         body.addWidget(self._output)
         body.addWidget(self._banner)
@@ -116,11 +161,24 @@ class RunPage(QWidget):
         return QWidget()
 
     # ---------- 运行控制 ----------
-    def start(self, config_path: str, config_name: str = "", supports_resume: bool = True) -> None:
-        """启动采集。不支持续采的格式（RLDS）在停止前后会提示数据完整性注意事项。"""
+    def start(self, config_path: str, config_name: str = "", supports_resume: bool = True,
+              has_platform: bool = False) -> None:
+        """启动采集。不支持续采的格式（RLDS）在停止前后会提示数据完整性注意事项。
+
+        ``has_platform`` 为 True 表示配置绑定了平台工单，运行页同时显示上传状态。
+        """
         if self._running:
             return
         self._format_supports_resume = supports_resume
+        self._has_platform = has_platform
+        self._batches = self._batches_done = self._batches_failed = 0
+        self._seen_batches.clear()
+        self._streams.clear()
+        self._stream_state.setText("")
+        self._platform_state.setText("等待批次产生" if has_platform else "")
+        for tile in (self._tile_uploaded, self._tile_upload_failed, self._tile_upload_waiting):
+            tile.set_value("0")
+        self._upload_panel.setVisible(has_platform)
         self._config_name.setText(config_name or config_path)
         self._stop_hint.setText("")
         self._stop_hint.setVisible(False)
@@ -151,7 +209,10 @@ class RunPage(QWidget):
             self._process.stop()
             stop.setText("强制结束")
             self._phase.setText("正在停止，等待当前操作结束…")
-            self._stop_hint.setText(RLDS_HINT if not self._format_supports_resume else STOP_HINT)
+            hint = RLDS_HINT if not self._format_supports_resume else STOP_HINT
+            if self._has_platform:
+                hint += UPLOAD_HINT
+            self._stop_hint.setText(hint)
             self._stop_hint.setVisible(True)
         else:
             self._process.stop()
@@ -181,6 +242,55 @@ class RunPage(QWidget):
                 self._progress.setValue(min(100, int(100 * data["success_total"] / self._target)))
         elif event.event == "run_end":
             self._on_run_end(data)
+        elif event.event.startswith("upload_"):
+            self._on_upload(event.event, data)
+        elif event.event == "heartbeat":
+            if data.get("state") in ("offline", "invalid"):      # 连接正常时不覆盖上传进度
+                self._platform_state.setText(HEARTBEAT_TEXT.get(data["state"], ""))
+        elif event.event == "stream":
+            self._on_stream(data)
+
+    # ---------- 相机实时预览推流 ----------
+    def _on_stream(self, data: dict) -> None:
+        """每路相机一行状态：推流中显示已推帧数，重连或失败时附上原因（不含推流令牌）。"""
+        self._streams[str(data.get("camera", ""))] = (
+            str(data.get("state", "")), int(data.get("frames", 0)), str(data.get("message", "")))
+        parts = []
+        for camera, (state, frames, message) in self._streams.items():
+            text = f"{camera} {STREAM_TEXT.get(state, state)}"
+            if state == STREAM_PUBLISHING:
+                text += f"（{frames} 帧）"
+            elif state in (STREAM_RECONNECTING, STREAM_FAILED) and message:
+                text += f"：{message}"
+            parts.append(text)
+        self._stream_state.setText("实时预览推流：" + "；".join(parts))
+
+    # ---------- 平台上传 ----------
+    def _on_upload(self, event: str, data: dict) -> None:
+        key = str(data.get("batch_key", ""))
+        if key not in self._seen_batches:
+            self._seen_batches.add(key)
+            self._batches += 1
+        if event == "upload_pending":
+            self._batches = max(self._batches, int(data.get("pending", 0)) + self._batches_done + self._batches_failed)
+            self._platform_state.setText(f"批次 {key} 等待上传")
+        elif event == "upload_start":
+            self._platform_state.setText(f"正在上传批次 {key}（{data.get('files', 0)} 个文件）")
+        elif event == "upload_progress":
+            self._platform_state.setText(
+                f"正在上传 {data.get('file', '')}（分片 {data.get('part', 0)}/{data.get('parts', 0)}）")
+        elif event == "upload_done":
+            self._batches_done += 1
+            self._platform_state.setText(
+                f"批次 {key} 服务端已存在，已跳过" if data.get("duplicate") else f"批次 {key} 上传完成")
+        elif event == "upload_failed":
+            self._batches_failed += 1
+            self._platform_state.setText(
+                f"设备凭证失效，批次 {key} 及之后的批次不再上传" if data.get("fatal")
+                else f"批次 {key} 上传失败：{data.get('reason', '')}")
+        self._tile_uploaded.set_value(str(self._batches_done))
+        self._tile_upload_failed.set_value(str(self._batches_failed))
+        self._tile_upload_waiting.set_value(str(max(0, self._batches - self._batches_done - self._batches_failed)))
 
     def _on_run_end(self, data: dict) -> None:
         self._ended = True
@@ -191,6 +301,17 @@ class RunPage(QWidget):
             text += "（部分成功集未能写入存储）"
         if data.get("incomplete") and not self._format_supports_resume:
             text += f"。{RLDS_HINT}"
+        if self._has_platform and "uploaded_batches" in data:
+            uploaded, failed, pending = (int(data.get(k, 0)) for k in
+                                         ("uploaded_batches", "failed_batches", "pending_batches"))
+            self._batches = max(self._batches, uploaded + failed + pending)
+            self._batches_done, self._batches_failed = uploaded, failed
+            self._tile_uploaded.set_value(str(uploaded))
+            self._tile_upload_failed.set_value(str(failed))
+            self._tile_upload_waiting.set_value(str(pending))
+            if failed or pending:
+                text += f"。上传：成功 {uploaded} 批，失败 {failed} 批，未上传 {pending} 批"
+                kind = "danger" if failed else kind
         self._banner.set_message(text, kind)
         self._phase.setText(text)
         self._dot.set_state("success" if kind == "success" else ("danger" if kind == "danger" else "idle"))

@@ -6,7 +6,7 @@ import socket
 import tempfile
 from typing import Callable
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout
 
 from collection.pico_check import CheckResult
@@ -19,9 +19,21 @@ CheckFn = Callable[[], list]
 class _CheckThread(QThread):
     done = Signal(object)
 
-    def __init__(self, checks: list, parent=None):
-        super().__init__(parent)
+    def __init__(self, checks: list):
+        # 不设父对象：线程对象由 _LINGERING 保管到运行结束，对话框被销毁时不会连带销毁运行中的线程
+        super().__init__()
         self._checks = checks
+        _LINGERING.append(self)
+        self.finished.connect(self.retire, Qt.ConnectionType.QueuedConnection)
+
+    def retire(self) -> None:
+        """线程结束后在主线程调用：等它完全退出再移出登记；重复调用没有副作用。
+
+        ``finished`` 发出时线程还没有完全退出，此时释放线程对象同样会让 Qt 中止进程。
+        """
+        self.wait()
+        if self in _LINGERING:
+            _LINGERING.remove(self)
 
     def run(self) -> None:
         results: list = []
@@ -33,9 +45,20 @@ class _CheckThread(QThread):
         self.done.emit(results)
 
 
-# 关闭对话框时等待检查线程结束的上限；超时仍未结束的线程移出对话框，由 _LINGERING 保管到运行结束
+# 关闭对话框时等待检查线程结束的上限；超时仍未结束的线程由 _LINGERING 继续保管到运行结束
 CHECK_WAIT_MS = 6000
+# 退出应用时等待检查线程结束的上限。检查项自带超时（adb 命令各 5 秒），这里只兜底
+QUIT_WAIT_MS = 20000
+# 仍在运行的检查线程。线程对象不设父对象而是登记在这里，运行结束后才移出：若以对话框为父对象，
+# 对话框在检查运行期间被销毁（如父页面被销毁，不经过 done()）时，Qt 会连带销毁运行中的线程并中止进程。
 _LINGERING: list[_CheckThread] = []
+
+
+def wait_pending_checks() -> None:
+    """退出应用前等待仍在运行的检查线程结束：进程退出时销毁运行中的线程会让 Qt 中止进程。"""
+    for thread in list(_LINGERING):
+        if thread.wait(QUIT_WAIT_MS):
+            thread.retire()
 
 
 def check_orcagym(address: str) -> list:
@@ -106,7 +129,7 @@ class PrecheckDialog(QDialog):
         working = QLabel("正在检查…")
         working.setObjectName("Caption")
         self._rows.addWidget(working)
-        self._thread = _CheckThread(self._checks, self)
+        self._thread = _CheckThread(self._checks)
         self._thread.done.connect(self._show_results)
         self._thread.start()
 
@@ -141,13 +164,11 @@ class PrecheckDialog(QDialog):
             self._rows.addWidget(working)
 
     def done(self, result: int) -> None:
-        """结束对话框（开始 / 取消 / 关闭窗口）前先等检查线程结束。
+        """结束对话框（开始 / 取消 / 关闭窗口）前先等检查线程结束（最多 ``CHECK_WAIT_MS`` 毫秒）。
 
-        线程以对话框为父对象：线程仍在运行时对话框被销毁，Qt 会中止整个进程。
+        线程对象不以对话框为父对象而由 ``_LINGERING`` 保管，因此超时仍未结束时关闭对话框也是安全的。
         """
         thread = self._thread
-        if thread is not None and thread.isRunning() and not thread.wait(CHECK_WAIT_MS):
-            thread.setParent(None)
-            _LINGERING.append(thread)
-            thread.finished.connect(lambda: _LINGERING.remove(thread))
+        if thread is not None and thread.wait(CHECK_WAIT_MS):
+            thread.retire()  # 线程已结束：立即移出登记，不等主线程处理 finished 的排队信号
         super().done(result)

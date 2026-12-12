@@ -409,6 +409,30 @@ class TestPrecheckDialog:
         flush()
         assert lingering == []
 
+    def test_destroying_the_parent_during_a_check_keeps_the_thread_alive(self):
+        """不经过 done() 销毁对话框（如父页面被销毁）也不能销毁运行中的线程：Qt 会因此中止整个进程。"""
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_check():
+            entered.set()
+            release.wait(5)
+            return [CheckResult("慢检查", True, "")]
+
+        page = QWidget()
+        dialog = PrecheckDialog("启动采集：demo", [slow_check], page)
+        assert entered.wait(2)
+        alive = weakref.ref(dialog)
+        lingering = precheck_dialog._LINGERING
+        del dialog
+        del page                                             # 连同子对话框一起销毁
+        gc.collect()
+        assert alive() is None
+        assert len(lingering) == 1 and lingering[0].isRunning()
+        release.set()
+        assert lingering[0].wait(5000)
+        flush()
+        assert lingering == []
+
 
 class TestShell:
     def test_sidebar_title_follows_the_shown_page(self):

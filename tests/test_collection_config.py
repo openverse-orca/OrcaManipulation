@@ -100,8 +100,9 @@ class TestDefaultProfileMatchesLegacy:
         robot = ROBOTS.get("openloong")
         profile = ConfigurableRobotProfile(robot, robot.default_observation, robot.default_action)
         assert {k: v.shape for k, v in profile.placeholder_obs().items()} == {
+            # 夹爪：每个夹爪 1 个驱动关节 + 5 个连杆随动关节
             "state/joint/position": (14,), "/action/joint/position": (14,), "/action/joint/motor": (14,),
-            "/action/effector/position": (2,), "/action/effector/motor": (2,),
+            "/action/effector/position": (12,), "/action/effector/motor": (2,),
             "/action/end/position": (6,), "/action/end/orientation": (8,),
         }
 
