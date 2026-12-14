@@ -7,7 +7,7 @@ name = "orca-manipulation"
 version = "0.1.0"
 description = "OrcaManipulation - Manipulation tasks for OrcaGym"
 requires-python = ">=3.10"
-dependencies = ["orca-gym", "typing-extensions"]
+dependencies = ["orca-gym==26.11.1", "typing-extensions"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
