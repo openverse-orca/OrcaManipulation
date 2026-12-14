@@ -3,12 +3,14 @@
 # 顶层 requirements.txt 提供通用依赖（orca-gym / numba / av / opencv-python / lerobot 等），
 # 此处通过 -r 引用；下面显式固定三进程联调的版本，保证多机环境一致。
 #
-# orca-* 包（orca-gym / orca-lab / orca-link / orca-xpbd）发布在 test.pypi.org，
-# 非官方 PyPI；必须加 test 源，否则 pip 找不到这些包。官方源仍作为主源。
---index-url https://pypi.org/simple/
---extra-index-url https://test.pypi.org/simple/
-
+# orca-gym 由顶层 requirements.txt 按 OrcaLab 官方安装指南安装（含 --index-url）：
+# https://docs.orca3d.cn/#/%E7%8E%AF%E5%A2%83%E5%87%86%E5%A4%87/Ubuntu%E7%B3%BB%E7%BB%9F%E5%AE%89%E8%A3%85OrcaLab%E6%8C%87%E5%8D%97_v1.0
+# -r 必须位于下面所有依赖之前，保证官方源先生效。
 -r ../../../requirements.txt
+
+# orca-link / orca-xpbd 未发布到 OrcaLab 官方私有源，固定版本仅存在于 test.pypi.org，
+# 必须额外加 test 源。此处不能再写 --index-url，否则会覆盖顶层文件设置的官方源。
+--extra-index-url https://test.pypi.org/simple/
 
 # orca 各包（三进程联调固定版本）
 orca-link==26.9.1.2

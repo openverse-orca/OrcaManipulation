@@ -113,7 +113,10 @@ orca-link           26.9.1.2
 orca-xpbd           26.9.1.2
 ```
 
-> `requirements.txt` 已内置两个源（官方 PyPI 主源 + test PyPI 次源，`orca-*` 包发布在 test.pypi.org），并通过 `-r ../../../requirements.txt` 引用顶层通用依赖。**orca-link（pip）提供 orcalink server + Client/Python 客户端，orca-xpbd（pip）提供 XPBD 二进制，均无需 git 下载。**
+> `requirements.txt` 已内置两个源，并通过 `-r ../../../requirements.txt` 引用顶层通用依赖：
+>
+> - 主源：OrcaLab 官方源，由顶层 `requirements.txt` 指定，`orca-gym` 从此处安装。安装、升级与版本切换请以[官方安装指南](https://docs.orca3d.cn/#/%E7%8E%AF%E5%A2%83%E5%87%86%E5%A4%87/Ubuntu%E7%B3%BB%E7%BB%9F%E5%AE%89%E8%A3%85OrcaLab%E6%8C%87%E5%8D%97_v1.0)为准。
+> - 次源：test.pypi.org，`orca-link` / `orca-xpbd` 的固定版本仅发布在此。**orca-link（pip）提供 orcalink server + Client/Python 客户端，orca-xpbd（pip）提供 XPBD 二进制，均无需 git 下载。**
 >
 > 若用 XPBD 源码二进制（推荐联调时，`ORCAXPBD_USE_PIP_PACKAGE=0`），`run_cloth_robot_p23c.sh` 会经 `ensure_xpbd_pip.py` 自动准备/编译 XPBD，不依赖 pip 包。
 
