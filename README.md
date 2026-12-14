@@ -50,6 +50,9 @@ DataCollectionManager (核心调度器)
 pip install -r requirements.txt
 ```
 
+> **安装源**：`requirements.txt` 已内置 `--index-url` 并固定 `orca-gym` 版本，上面的命令可直接执行。
+> OrcaLab 的安装、升级与版本切换请以[官方安装指南](https://docs.orca3d.cn/#/%E7%8E%AF%E5%A2%83%E5%87%86%E5%A4%87/Ubuntu%E7%B3%BB%E7%BB%9F%E5%AE%89%E8%A3%85OrcaLab%E6%8C%87%E5%8D%97_v1.0)为准。
+
 ### 2. 数据采集相关脚本（同一目录）
 
 在运行下列脚本前，请确保 **OrcaGym / 仿真服务** 已启动，且地址与代码中一致（默认 **`localhost:50051`**）。建议在示例目录下执行：
