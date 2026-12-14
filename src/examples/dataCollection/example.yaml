@@ -82,11 +82,7 @@ light:
   # light.existing.name 是场景中已有灯光的名字
   # light.existing.random.intensity: 灯光强度随机范围 [min, max]
   # light.existing.random.color: 灯光颜色各分量随机范围 [[min,max],[min,max],[min,max]]，取值 0.0~1.0
-  existing:
-    names: ["spotlight"]
-    random:
-      intensity: [50, 100]
-      color: [[0.5, 1.0], [0.5, 1.0], [0.5, 1.0]]
+  # example 场景当前无预置灯光，故未配置 existing 段；有预置灯的场景按上述字段填写
 
 # task是任务的配置，参数根据任务类型不同而不同
 task:
