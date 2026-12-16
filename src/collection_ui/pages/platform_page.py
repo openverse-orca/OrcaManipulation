@@ -53,7 +53,7 @@ from collection_ui.pages.platform_settings_dialog import PlatformSettingsDialog
 from collection_ui.pages.precheck_dialog import PrecheckDialog, build_checks
 from collection_ui.platform_service import STATE_TEXT, PlatformService, default_client
 from collection_ui.widgets.displays import StatTile, StatusDot
-from collection_ui.widgets.pickers import ActionButtons, Divider, PathPicker
+from collection_ui.widgets.pickers import ActionButtons, ComboBox, Divider, PathPicker
 
 STATE_LABELS = {
     "WORKING": "进行中",
@@ -107,7 +107,7 @@ class PlatformPage(QWidget):
         self._title.setObjectName("PageTitle")
         self._caption = QLabel("")
         self._caption.setObjectName("Caption")
-        self._credential = QComboBox()
+        self._credential = ComboBox()
         self._credential.setMinimumWidth(180)
         self._credential.currentIndexChanged.connect(self._credential_selected)
         self._manage = QToolButton()
@@ -159,11 +159,11 @@ class PlatformPage(QWidget):
         detail.addLayout(self._details)
 
         # 本工单的运行参数：场景与场景任务常驻，其余收在折叠区
-        self._scene = QComboBox()
+        self._scene = ComboBox()
         self._scene.setPlaceholderText("选择场景")
         for scene in self._scenes.scenes():
             self._scene.addItem(f"{scene.title}（{scene.id}）", scene.id)
-        self._task = QComboBox()
+        self._task = ComboBox()
         self._task.setPlaceholderText("选择场景任务")
         self._run_heading = QLabel("本工单的采集配置")
         self._run_heading.setObjectName("SectionTitle")
@@ -179,7 +179,7 @@ class PlatformPage(QWidget):
         self._more_toggle.setArrowType(Qt.ArrowType.RightArrow)
         self._more_toggle.setCheckable(True)
         self._more_toggle.toggled.connect(self._show_more)
-        self._mode = QComboBox()
+        self._mode = ComboBox()
         for mode in self._modes.specs():
             self._mode.addItem(mode.title, mode.id)
         self._orcagym = QLineEdit()

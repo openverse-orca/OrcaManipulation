@@ -1,13 +1,13 @@
 """创建采集配置的六步：机器人 → 采集数据 → 存储格式与目录 → 数量 → 模式 → 场景与任务。"""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QFormLayout, QLabel, QLineEdit, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QSpinBox, QVBoxLayout, QWidget
 
 from collection.config import ValidationError
 from collection.registry import FormatRegistry, ModeRegistry, RobotRegistry, SceneRegistry
 from collection_ui.pages.wizard.wizard_frame import WizardStep, step_page
 from collection_ui.widgets.displays import SignalCheckTree
-from collection_ui.widgets.pickers import CardItem, CardPicker, PathPicker
+from collection_ui.widgets.pickers import CardItem, CardPicker, ComboBox, PathPicker
 
 
 def build_option_form(fields: list, on_change=None) -> tuple[QWidget, object, dict]:
@@ -29,14 +29,14 @@ def build_option_form(fields: list, on_change=None) -> tuple[QWidget, object, di
             signal, getter, setter = (widget.valueChanged, lambda w=widget: w.value(),
                                       lambda value, w=widget: w.setValue(int(value)))
         elif field.type == "bool":
-            widget = QComboBox()
+            widget = ComboBox()
             widget.addItem("否", False)
             widget.addItem("是", True)
             widget.setCurrentIndex(1 if field.default else 0)
             signal, getter, setter = (widget.currentIndexChanged, lambda w=widget: w.currentData(),
                                       lambda value, w=widget: w.setCurrentIndex(1 if value else 0))
         elif field.type == "choice":
-            widget = QComboBox()
+            widget = ComboBox()
             widget.addItems(list(field.choices or ()))
             widget.setCurrentText(str(field.default))
             signal, getter, setter = (widget.currentIndexChanged, lambda w=widget: w.currentText(),
@@ -332,8 +332,8 @@ class SceneStep(WizardStep):
     def __init__(self, state: WizardState, scenes: SceneRegistry):
         super().__init__()
         self.state, self.scenes = state, scenes
-        self._scene = QComboBox()
-        self._task = QComboBox()
+        self._scene = ComboBox()
+        self._task = ComboBox()
         self._task_scene = ""                      # 任务列表当前对应的场景
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -17,6 +18,24 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+class ComboBox(QComboBox):
+    """滚轮仅在已获得焦点时切换选项。
+
+    QComboBox 默认的 WheelFocus 让鼠标仅悬浮时滚轮就会抢焦点并改值，用户本意往往只是滚动页面。
+    这里改为点击 / Tab 才聚焦；未聚焦时滚轮事件交给父级（如页面的 QScrollArea）处理。
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 @dataclass(frozen=True)
