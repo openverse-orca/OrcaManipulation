@@ -697,8 +697,9 @@ class DataCollectionManager:
 
         Args:
             obs: 当前步观测（env.step 内采样的纯 env 状态）
-            command_targets: 管理器在 run_controllers 后采集的命令目标快照，
-                与 obs 同帧配对落盘（/action/end/target_*）
+            command_targets: 管理器在 run_controllers 后采集的命令目标快照
+                （/action/end/target_*），是产生 obs 的命令；各存储类落盘时
+                后移一帧，使第 i 行为 (obs_i, command_{i+1})
             data_recording_started: 是否已开始记录
 
         Returns:

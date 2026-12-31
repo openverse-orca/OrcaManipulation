@@ -11,7 +11,7 @@ import numpy as np
 
 from conf import tiangong2_conf
 from dataStorage.abstract_data_storage import Hdf5DataStorage
-from dataStorage.robot_profile import RobotProfile
+from dataStorage.robot_profile import TARGET_EE_NAMES, RobotProfile
 from orca_gym.environment.orca_gym_local_env import OrcaGymLocalEnv
 
 
@@ -39,18 +39,29 @@ def _build_tiangong2_state_names() -> list[str]:
     return names
 
 
+# action 列名：末端目标（控制器命令）+ 灵巧手 ctrl 归一化值，顺序同 state 的灵巧手部分
+_TIANGONG2_ACTION_NAMES: list[str] = TARGET_EE_NAMES + _build_tiangong2_state_names()[14:]
+
+
 class Tiangong2RobotProfile(RobotProfile):
     """Tiangong2 机器人型号 profile（格式无关）。
 
     obs_callback（HDF5 / LeRobot 共用）：
         采集关节位置、电机值、末端位姿等观测数据。
 
-    build_state（仅 LeRobot 调用）：
+    build_state（LeRobot / RLDS 调用）：
         组装 state 向量（38 维）：
         [l_pos(3), l_quat_xyzw(4), r_pos(3), r_quat_xyzw(4),
          l_hand_norm(12), r_hand_norm(12)]
         手部归一化：每个 actuator 按 conf.actuator_ranges[i] 的最大值
         独立归一化到 [0, 1]。
+
+    build_action（LeRobot / RLDS 调用）：
+        组装 action 向量（38 维，控制器命令）：
+        [l_target_pos(3), l_target_quat_xyzw(4), r_target_pos(3), r_target_quat_xyzw(4),
+         l_hand_norm(12), r_hand_norm(12)]
+        末端目标来自臂控制器命令快照 ``/action/end/target_*``，手部为当前步
+        灵巧手 ctrl（归一化同 state）。
     """
 
     def __init__(self):
@@ -127,15 +138,45 @@ class Tiangong2RobotProfile(RobotProfile):
         """
         pos = np.asarray(obs["/action/end/position"], dtype=np.float32)    # (2, 3)
         quat = np.asarray(obs["/action/end/orientation"], dtype=np.float32)  # (2, 4)
-        motor = np.asarray(obs["/action/effector/motor"], dtype=np.float32).flatten()
-        l_motor = motor[:self._n_l]
-        r_motor = motor[self._n_l:]
-        l_norm = np.clip(l_motor, 0.0, self._l_hand_max) / self._l_hand_max
-        r_norm = np.clip(r_motor, 0.0, self._r_hand_max) / self._r_hand_max
         return np.concatenate([
             pos[0], quat[0],
             pos[1], quat[1],
-            l_norm, r_norm,
+            self._hand_norm(obs),
+        ]).astype(np.float32)
+
+    def _hand_norm(self, obs: dict) -> np.ndarray:
+        """灵巧手 ctrl（``/action/effector/motor``）各 actuator 按量程归一化到 [0, 1]。"""
+        motor = np.asarray(obs["/action/effector/motor"], dtype=np.float32).flatten()
+        l_norm = np.clip(motor[:self._n_l], 0.0, self._l_hand_max) / self._l_hand_max
+        r_norm = np.clip(motor[self._n_l:], 0.0, self._r_hand_max) / self._r_hand_max
+        return np.concatenate([l_norm, r_norm])
+
+    @property
+    def action_dim(self) -> int:
+        return self.state_dim
+
+    @property
+    def action_names(self) -> list[str]:
+        return _TIANGONG2_ACTION_NAMES
+
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        """从控制器命令快照组装 action：末端目标 + 灵巧手 ctrl 归一化值。
+
+        Args:
+            obs: ``obs_callback`` 返回的观测字典，需包含 "/action/effector/motor"。
+            command_targets: 臂控制器命令快照，需包含
+                "/action/end/target_position" (2, 3) 与
+                "/action/end/target_orientation" (2, 4)。
+
+        Returns:
+            float32 向量，形状与 state 相同，灵巧手部分已归一化。
+        """
+        pos = np.asarray(command_targets["/action/end/target_position"], dtype=np.float32)
+        quat = np.asarray(command_targets["/action/end/target_orientation"], dtype=np.float32)
+        return np.concatenate([
+            pos[0], quat[0],
+            pos[1], quat[1],
+            self._hand_norm(obs),
         ]).astype(np.float32)
 
 

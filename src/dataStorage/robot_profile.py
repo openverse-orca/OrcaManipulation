@@ -20,6 +20,15 @@ import numpy as np
 if TYPE_CHECKING:
     from orca_gym.environment.orca_gym_local_env import OrcaGymLocalEnv
 
+# 左右手末端目标列名：l_target_pos(3), l_target_quat_xyzw(4),
+# r_target_pos(3), r_target_quat_xyzw(4)
+TARGET_EE_NAMES: list[str] = [
+    "l_target_pos_x", "l_target_pos_y", "l_target_pos_z",
+    "l_target_quat_x", "l_target_quat_y", "l_target_quat_z", "l_target_quat_w",
+    "r_target_pos_x", "r_target_pos_y", "r_target_pos_z",
+    "r_target_quat_x", "r_target_quat_y", "r_target_quat_z", "r_target_quat_w",
+]
+
 
 class RobotProfile(abc.ABC):
     """机器人型号抽象基类（格式无关）。
@@ -79,3 +88,39 @@ class RobotProfile(abc.ABC):
     def state_names(self) -> list[str]:
         """LeRobot state 列名。"""
         ...
+
+    @abc.abstractmethod
+    def build_action(self, obs: dict, command_targets: dict | None) -> np.ndarray:
+        """从控制器命令快照组装 action 向量。
+
+        仅 LeRobot / RLDS 格式调用。返回 float32 向量。
+
+        Args:
+            obs: ``obs_callback`` 返回的观测字典（提供夹爪命令等 ``ctrl`` 量）。
+            command_targets: 数采管理器在 ``run_controllers`` 之后采集的命令快照，
+                键为数据集路径（如 ``/action/end/target_position``）。
+
+        Returns:
+            float32 向量，形状 ``(action_dim,)``。
+        """
+        ...
+
+    @property
+    @abc.abstractmethod
+    def action_dim(self) -> int:
+        """action 向量维度。"""
+        ...
+
+    @property
+    @abc.abstractmethod
+    def action_names(self) -> list[str]:
+        """action 列名。"""
+        ...
+
+    @property
+    def dataset_attrs(self) -> dict[str, dict]:
+        """HDF5 数据集的列名等属性：``{数据集路径: {属性名: 属性值}}``。
+
+        ``Hdf5DataStorage`` 落盘时写入对应 dataset 的 ``attrs``；默认不写任何属性。
+        """
+        return {}
